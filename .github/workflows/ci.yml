@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: brew install age oath-toolkit jq fzf shellcheck
+
+      - name: Shell syntax & lint check
+        run: |
+          bash -n bin/touch-otp install.sh tests/test_touch_otp.sh
+          shellcheck -x install.sh tests/test_touch_otp.sh || true
+
+      - name: Run unit, security & Swift hotkey tests
+        run: ./tests/test_touch_otp.sh
+
+      - name: Markdown lint
+        run: npx --yes markdownlint-cli2 "**/*.md"

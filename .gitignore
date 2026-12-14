@@ -1,0 +1,9 @@
+.DS_Store
+*.age
+*.key
+vault.json
+index.json
+policy.json
+hotkey.log
+touch-otp-hotkey
+ente-auth-codes-*.txt

@@ -1,0 +1,2088 @@
+#!/usr/bin/env bash
+# touch-otp — Apple Secure Enclave (Touch ID) gated TOTP CLI for humans & AI Agents.
+#
+# Security guarantees:
+# - TOTP seeds are stored encrypted at rest (~/.config/touch-otp/vault.json.age)
+#   using an Apple Silicon Secure Enclave key (~/.config/touch-otp/se.key).
+# - Every `get` invokes hardware-enforced Touch ID / passcode via age-plugin-se.
+# - Plaintext seeds are never written to disk, never passed in CLI argv (ps-safe),
+#   and never printed to stdout/stderr.
+# - Non-interactive callers (AI Agents) and `--agent` invocations are strictly
+#   restricted by the tag allowlist in ~/.config/touch-otp/policy.json
+#   (`agent_allowed_tags`, deny-all by default), while interactive human sessions
+#   (`pick`, `gui-pick`, TTY `list`/`get`) can access the entire vault.
+# - Optional `sync` strictly refuses to reuse a daily BWS_ACCESS_TOKEN.
+
+set -euo pipefail
+umask 077
+
+export PATH="${PATH}:/opt/homebrew/bin:/usr/local/bin:${HOME}/.local/bin"
+
+VERSION="0.1.0"
+CONFIG_DIR="${TOUCH_OTP_DIR:-${HOME}/.config/touch-otp}"
+KEY_FILE="${CONFIG_DIR}/se.key"
+VAULT_FILE="${CONFIG_DIR}/vault.json.age"
+INDEX_FILE="${CONFIG_DIR}/index.json"
+POLICY_FILE="${CONFIG_DIR}/policy.json"
+
+TMP_FILES=()
+cleanup() {
+  local rc=$?
+  local f
+  if [[ ${#TMP_FILES[@]} -gt 0 ]]; then
+    for f in "${TMP_FILES[@]}"; do
+      if [[ -n "$f" && -e "$f" ]]; then
+        rm -f "$f"
+      fi
+    done
+  fi
+  return "$rc"
+}
+trap cleanup EXIT INT TERM
+
+die() {
+  printf 'touch-otp: error: %s\n' "$*" >&2
+  exit 1
+}
+
+info() {
+  printf 'touch-otp: %s\n' "$*" >&2
+}
+
+require_cmd() {
+  local cmd
+  for cmd in "$@"; do
+    command -v "$cmd" >/dev/null 2>&1 || die "missing required command: $cmd"
+  done
+}
+
+validate_alias() {
+  local alias_name="$1"
+  if [[ -z "$alias_name" || ${#alias_name} -gt 128 ]]; then
+    die "invalid alias length: must be 1..128 characters"
+  fi
+  if [[ ! "$alias_name" =~ ^[A-Za-z0-9._:@/-]+$ ]]; then
+    die "invalid alias '$alias_name' (allowed: A-Z a-z 0-9 . _ : @ / -)"
+  fi
+}
+
+# Determines whether Agent tag allowlist policy applies to this invocation.
+# Pass 1 to force agent mode, 0 to force human mode (only for explicit interactive/GUI flows),
+# or "" for auto (enforces policy automatically when TOUCH_OTP_AGENT_MODE=1 or non-TTY).
+should_enforce_agent_policy() {
+  local explicit="${1:-}"
+  if [[ "$explicit" == "1" ]]; then
+    return 0
+  fi
+  if [[ "$explicit" == "0" ]]; then
+    return 1
+  fi
+  if [[ "${TOUCH_OTP_AGENT_MODE:-0}" == "1" ]]; then
+    return 0
+  fi
+  # Non-interactive shell (e.g. AI Agent tool call) defaults to agent policy enforcement.
+  if [[ ! -t 0 ]]; then
+    return 0
+  fi
+  return 1
+}
+
+# Outputs JSON array of allowed lowercase tags for Agent mode (default [] = deny all).
+get_agent_allowed_tags_json() {
+  if [[ -f "$POLICY_FILE" ]]; then
+    jq -c '(.agent_allowed_tags // []) | map(tostring | ascii_downcase)' "$POLICY_FILE" 2>/dev/null || printf '[]'
+  else
+    printf '[]'
+  fi
+}
+
+# Filters index JSON on stdin according to Agent allowlist policy when active.
+filter_index_for_policy() {
+  local enforce="$1"
+  if [[ "$enforce" != "1" ]]; then
+    cat
+    return 0
+  fi
+  local allowed_json
+  allowed_json="$(get_agent_allowed_tags_json)"
+  jq --argjson allowed "$allowed_json" '
+    with_entries(
+      select(
+        ((.value.tags // []) | map(tostring | ascii_downcase)) as $t
+        | any($t[]; . as $x | ($allowed | index($x)) != null)
+      )
+    )
+  '
+}
+
+get_pubkey() {
+  [[ -f "$KEY_FILE" ]] || die "key file not found: $KEY_FILE (run 'touch-otp init' first)"
+  local pubkey
+  pubkey="$(grep '^# public key:' "$KEY_FILE" | head -n 1 | awk '{print $NF}')"
+  [[ -n "$pubkey" ]] || die "could not extract public key from $KEY_FILE"
+  printf '%s' "$pubkey"
+}
+
+decrypt_vault() {
+  [[ -f "$KEY_FILE" ]] || die "key file not found: $KEY_FILE (run 'touch-otp init' first)"
+  [[ -f "$VAULT_FILE" ]] || die "vault file not found: $VAULT_FILE (run 'touch-otp init', 'add', or 'import')"
+  age --decrypt -i "$KEY_FILE" "$VAULT_FILE"
+}
+
+# Builds secret-free index JSON from vault JSON on stdin, enriching domains automatically.
+build_index_from_stdin() {
+  python3 -c '
+import json, re, sys
+
+BUILTIN_ISSUER_DOMAINS = {
+    "aliyun": ["aliyun.com", "signin.aliyun.com"],
+    "alibaba": ["aliyun.com", "alibabacloud.com"],
+    "github": ["github.com"],
+    "bitwarden": ["bitwarden.com", "vault.bitwarden.com"],
+    "microsoft": ["microsoft.com", "login.live.com", "account.microsoft.com"],
+    "aws": ["aws.amazon.com", "signin.aws.amazon.com"],
+    "amazon web services": ["aws.amazon.com", "signin.aws.amazon.com"],
+    "docker": ["hub.docker.com", "app.docker.com"],
+    "pypi": ["pypi.org"],
+    "openai": ["openai.com", "chatgpt.com"],
+    "stripe": ["stripe.com", "dashboard.stripe.com"],
+    "google": ["accounts.google.com", "google.com"],
+    "slack": ["slack.com"],
+    "jetbrains": ["account.jetbrains.com", "jetbrains.com"],
+    "linkedin": ["linkedin.com"],
+    "twitter": ["x.com", "twitter.com"],
+    "godaddy": ["godaddy.com", "sso.godaddy.com"],
+    "openrouter": ["openrouter.ai"],
+}
+
+def extract_domains(entry):
+    seen = set()
+    out = []
+    def add_host(h):
+        h = (h or "").strip().lower().rstrip("/")
+        if ":" in h:
+            h = h.split(":", 1)[0]
+        if h and "." in h and re.fullmatch(r"[a-z0-9.-]+", h) and h not in seen:
+            seen.add(h)
+            out.append(h)
+
+    for d in (entry.get("domains") or []):
+        add_host(str(d))
+
+    note = str(entry.get("note") or "")
+    for m in re.finditer(r"(?:^|\s)domains:([^\s]+)", note, flags=re.I):
+        for part in m.group(1).split(","):
+            add_host(part)
+    for m in re.finditer(r"https?://([^\s/]+)", note, flags=re.I):
+        add_host(m.group(1))
+
+    issuer = str(entry.get("issuer") or "").strip()
+    if "." in issuer and " " not in issuer:
+        add_host(issuer)
+    il = issuer.lower()
+    for key, doms in BUILTIN_ISSUER_DOMAINS.items():
+        if key in il:
+            for d in doms:
+                add_host(d)
+    return out
+
+vault = json.load(sys.stdin)
+index = {}
+for alias, entry in vault.items():
+    if not isinstance(entry, dict):
+        continue
+    index[alias] = {
+        "issuer": str(entry.get("issuer") or ""),
+        "account": str(entry.get("account") or ""),
+        "digits": int(entry.get("digits") or 6),
+        "period": int(entry.get("period") or 30),
+        "algorithm": str(entry.get("algorithm") or "sha1"),
+        "tags": list(entry.get("tags") or []),
+        "domains": extract_domains(entry),
+        "note": str(entry.get("note") or ""),
+    }
+print(json.dumps(index, ensure_ascii=False, indent=2))
+'
+}
+
+# Reads vault JSON from stdin, atomically encrypts to VAULT_FILE and updates INDEX_FILE.
+write_vault_and_index_from_stdin() {
+  require_cmd age jq python3
+  mkdir -p "$CONFIG_DIR"
+  chmod 700 "$CONFIG_DIR"
+
+  local pubkey vault_json tmp_age tmp_idx
+  pubkey="$(get_pubkey)"
+  vault_json="$(cat)"
+
+  printf '%s\n' "$vault_json" | jq -e 'type == "object"' >/dev/null \
+    || die "internal error: vault payload is not a JSON object"
+
+  tmp_age="$(mktemp "${CONFIG_DIR}/.vault.json.age.XXXXXX")"
+  tmp_idx="$(mktemp "${CONFIG_DIR}/.index.json.XXXXXX")"
+  TMP_FILES+=("$tmp_age" "$tmp_idx")
+
+  printf '%s\n' "$vault_json" | age -r "$pubkey" -o "$tmp_age" 2>/dev/null \
+    || printf '%s\n' "$vault_json" | age -r "$pubkey" -o "$tmp_age"
+
+  printf '%s\n' "$vault_json" | build_index_from_stdin > "$tmp_idx"
+
+  chmod 600 "$tmp_age" "$tmp_idx"
+  mv -f "$tmp_age" "$VAULT_FILE"
+  mv -f "$tmp_idx" "$INDEX_FILE"
+}
+
+usage() {
+  cat <<'EOF'
+Usage: touch-otp <command> [options]
+
+Commands:
+  status                         Check tools, permissions, key, vault, and agent policy (no Touch ID)
+  init [--strict-biometry]       Initialize ~/.config/touch-otp, Secure Enclave key & deny-all policy
+  policy [action]                Manage AI Agent tag allowlist (~/.config/touch-otp/policy.json)
+      show                       Display current policy (default)
+      set-agent-tags <t1,t2>     Allow Agent access ONLY to entries with these tags (e.g. Work)
+      clear-agent-tags           Deny all Agent access (set agent_allowed_tags=[])
+  list [--json] [--tag <tag>] [--agent]
+                                 List available aliases from non-sensitive index (no Touch ID)
+  suggest [options]              Rank best matching aliases for a URL/host/keyword (no Touch ID)
+      --context <text>           Target URL, hostname, or keyword (e.g. github.com)
+      --auto-context             Detect active browser URL & current git remote automatically
+      --agent                    Enforce agent_allowed_tags allowlist (auto-enforced when non-TTY)
+      --json                     Output structured JSON with ambiguous flag (for Agents)
+  pick [query] [options]         Interactive terminal fuzzy picker (fzf) + Touch ID copy (all entries)
+      --context <text>           Extra context hint for default recommendation
+      --no-copy                  Print code without copying to clipboard
+  gui-pick                       macOS native picker dialog (all entries)
+  hotkey [action]                Manage native macOS global hotkey daemon (no Accessibility needed)
+      install [--key <combo>]    Compile & load LaunchAgent (default: ctrl+opt+o, e.g. cmd+shift+f12)
+      status                     Show current hotkey combo and LaunchAgent status (default)
+      uninstall                  Stop and remove global hotkey LaunchAgent & binary
+  get <alias> [options]          Generate OTP code via Touch ID (outputs only code by default)
+      -w, --wait                 Wait for next time window if remaining seconds < threshold
+      --min-remaining <sec>      Wait threshold in seconds when --wait is set (default: 5)
+      --meta                     Output JSON with code and remaining seconds (no secret)
+      -c, --copy                 Copy generated code to macOS clipboard (pbcopy)
+      -q, --quiet                Suppress stdout code output (useful with --copy)
+      --agent                    Enforce agent_allowed_tags allowlist (auto-enforced when non-TTY)
+  meta <alias> [options]         Update alias, note, domains, or tags (triggers Touch ID)
+      --rename <new-alias>       Rename entry alias
+      --note <text>              Replace entry note
+      --domains <d1,d2>          Set comma-separated domains for auto-recommendation
+      --tags <t1,t2>             Set comma-separated tags
+  add <alias>                    Interactively add/update a TOTP entry (Base32 or otpauth:// URI)
+  remove <alias>                 Remove an entry from the encrypted vault
+  reindex                        Rebuild non-sensitive index.json from vault.json.age (triggers Touch ID)
+  import <file|-> [options]      Import otpauth:// URIs (e.g. Ente Auth export) into Touch ID vault
+      --tag <tag>                Only import entries carrying this tag (repeatable, case-insensitive)
+      --exclude-tag <tag>        Skip entries carrying this tag (repeatable, case-insensitive)
+      --merge                    Merge into existing local vault (triggers Touch ID; default: replace)
+      --dry-run                  Preview parsed aliases and tags without modifying vault
+      --delete-source            Remove plaintext <file> after successful import
+      --allow-empty              Allow overwriting vault when 0 entries match filters
+  sync [options]                 (Optional) Sync TOTP archive from isolated bws project
+      --project-id <uuid>        BWS project UUID
+      --project-name <name>      BWS project name (default: totp-archive)
+      --merge                    Merge with existing local entries (default: replace from bws)
+      --dry-run                  Preview aliases from bws without modifying local vault
+      --allow-empty              Allow overwriting vault when bws project has 0 TOTP entries
+
+Environment:
+  TOUCH_OTP_DIR                  Override config directory (default: ~/.config/touch-otp)
+  TOUCH_OTP_AGENT_MODE           Set to 1 to force Agent tag allowlist enforcement
+  TOUCH_OTP_ARCHIVE_BWS_TOKEN    One-shot BWS token for `sync` (prompted interactively if unset)
+EOF
+}
+
+cmd_status() {
+  local tool status_str count="n/a" pubkey="(missing)" dir_perm="(missing)" key_perm="(missing)" vault_perm="(missing)" policy_str="none (Agent deny-all)"
+
+  printf 'Config dir : %s\n' "$CONFIG_DIR"
+  if [[ -d "$CONFIG_DIR" ]]; then
+    dir_perm="$(stat -f '%Lp' "$CONFIG_DIR" 2>/dev/null || echo 'unknown')"
+  fi
+  printf 'Dir perms  : %s\n' "$dir_perm"
+
+  if [[ -f "$KEY_FILE" ]]; then
+    key_perm="$(stat -f '%Lp' "$KEY_FILE" 2>/dev/null || echo 'unknown')"
+    pubkey="$(grep '^# public key:' "$KEY_FILE" | head -n 1 | awk '{print $NF}')"
+    printf 'Key file   : %s (perms %s)\n' "$KEY_FILE" "$key_perm"
+    printf 'Public key : %s\n' "$pubkey"
+  else
+    printf 'Key file   : missing (%s)\n' "$KEY_FILE"
+  fi
+
+  if [[ -f "$VAULT_FILE" ]]; then
+    vault_perm="$(stat -f '%Lp' "$VAULT_FILE" 2>/dev/null || echo 'unknown')"
+    printf 'Vault file : %s (perms %s)\n' "$VAULT_FILE" "$vault_perm"
+  else
+    printf 'Vault file : missing (%s)\n' "$VAULT_FILE"
+  fi
+
+  if [[ -f "$INDEX_FILE" ]]; then
+    if command -v jq >/dev/null 2>&1; then
+      count="$(jq 'length' "$INDEX_FILE" 2>/dev/null || echo 'invalid')"
+    fi
+    printf 'Index file : %s (%s entries)\n' "$INDEX_FILE" "$count"
+  else
+    printf 'Index file : missing (run '\''touch-otp reindex'\'' if vault exists)\n'
+  fi
+
+  if [[ -f "$POLICY_FILE" ]] && command -v jq >/dev/null 2>&1; then
+    local tags_csv
+    tags_csv="$(jq -r '(.agent_allowed_tags // []) | if length == 0 then "(none: deny-all)" else join(", ") end' "$POLICY_FILE" 2>/dev/null || echo 'invalid')"
+    policy_str="${POLICY_FILE} -> agent_allowed_tags: ${tags_csv}"
+  fi
+  printf 'Policy     : %s\n' "$policy_str"
+
+  printf 'Dependencies:\n'
+  for tool in age age-plugin-se oathtool jq fzf python3 bws; do
+    if command -v "$tool" >/dev/null 2>&1; then
+      status_str="ok ($(command -v "$tool"))"
+    else
+      if [[ "$tool" == "fzf" || "$tool" == "bws" ]]; then
+        status_str="optional (not installed)"
+      else
+        status_str="MISSING"
+      fi
+    fi
+    printf '  %-14s %s\n' "$tool" "$status_str"
+  done
+}
+
+cmd_policy() {
+  local action="${1:-show}"
+  shift || true
+  require_cmd jq
+
+  case "$action" in
+    show)
+      if [[ -f "$POLICY_FILE" ]]; then
+        jq '.' "$POLICY_FILE"
+      else
+        printf '{\n  "agent_allowed_tags": []\n}\n'
+      fi
+      ;;
+    set-agent-tags)
+      local csv="${1:-}"
+      [[ -n "$csv" ]] || die "usage: touch-otp policy set-agent-tags <tag1,tag2,...>"
+      mkdir -p "$CONFIG_DIR"
+      chmod 700 "$CONFIG_DIR"
+      local tmp_pol
+      tmp_pol="$(mktemp "${CONFIG_DIR}/.policy.json.XXXXXX")"
+      TMP_FILES+=("$tmp_pol")
+      jq -n --arg csv "$csv" '{
+        agent_allowed_tags: ($csv | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0)) | unique)
+      }' > "$tmp_pol"
+      chmod 600 "$tmp_pol"
+      mv -f "$tmp_pol" "$POLICY_FILE"
+      info "updated agent policy: $(jq -c '.' "$POLICY_FILE")"
+      ;;
+    clear-agent-tags)
+      mkdir -p "$CONFIG_DIR"
+      chmod 700 "$CONFIG_DIR"
+      local tmp_pol
+      tmp_pol="$(mktemp "${CONFIG_DIR}/.policy.json.XXXXXX")"
+      TMP_FILES+=("$tmp_pol")
+      printf '{\n  "agent_allowed_tags": []\n}\n' > "$tmp_pol"
+      chmod 600 "$tmp_pol"
+      mv -f "$tmp_pol" "$POLICY_FILE"
+      info "cleared agent_allowed_tags (Agent access: deny-all)"
+      ;;
+    -h|--help) usage; exit 0 ;;
+    *) die "unknown policy action: $action (use: show | set-agent-tags | clear-agent-tags)" ;;
+  esac
+}
+
+cmd_init() {
+  local access_control="any-biometry-or-passcode"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --strict-biometry) access_control="any-biometry"; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "unknown option for init: $1" ;;
+    esac
+  done
+
+  require_cmd age age-plugin-se jq python3
+  mkdir -p "$CONFIG_DIR"
+  chmod 700 "$CONFIG_DIR"
+
+  if [[ -f "$KEY_FILE" ]]; then
+    info "existing key preserved: $KEY_FILE"
+  else
+    info "generating Secure Enclave key (access-control=${access_control})..."
+    age-plugin-se keygen --access-control="$access_control" -o "$KEY_FILE"
+    chmod 600 "$KEY_FILE"
+    info "generated key: $KEY_FILE"
+  fi
+
+  if [[ -f "$VAULT_FILE" ]]; then
+    info "existing vault preserved: $VAULT_FILE"
+  else
+    printf '{}\n' | write_vault_and_index_from_stdin
+    info "initialized empty encrypted vault: $VAULT_FILE"
+  fi
+
+  if [[ ! -f "$POLICY_FILE" ]]; then
+    printf '{\n  "agent_allowed_tags": []\n}\n' > "$POLICY_FILE"
+    chmod 600 "$POLICY_FILE"
+    info "initialized deny-all agent policy: $POLICY_FILE (opt in via 'touch-otp policy set-agent-tags <Tag>')"
+  fi
+
+  printf 'Public key: %s\n' "$(get_pubkey)"
+}
+
+cmd_list() {
+  local as_json=0 filter_tag="" explicit_agent=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --json) as_json=1; shift ;;
+      --agent) explicit_agent="1"; shift ;;
+      --all|--human)
+        [[ -t 0 || "${TOUCH_OTP_INTERNAL_HUMAN:-0}" == "1" ]] || die "--all/--human requires an interactive terminal"
+        explicit_agent="0"; shift ;;
+      --tag)
+        [[ $# -ge 2 ]] || die "--tag requires a value"
+        filter_tag="$2"; shift 2 ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "unknown option for list: $1" ;;
+    esac
+  done
+
+  require_cmd jq
+
+  if [[ ! -f "$INDEX_FILE" ]]; then
+    if [[ -f "$VAULT_FILE" ]]; then
+      die "index not found ($INDEX_FILE); run 'touch-otp reindex' once (triggers Touch ID) to build non-sensitive index"
+    fi
+    die "vault not initialized; run 'touch-otp init' first"
+  fi
+
+  local enforce="0"
+  if should_enforce_agent_policy "$explicit_agent"; then
+    enforce="1"
+  fi
+
+  local filtered
+  filtered="$(cat "$INDEX_FILE" | filter_index_for_policy "$enforce")"
+  if [[ -n "$filter_tag" ]]; then
+    filtered="$(printf '%s\n' "$filtered" | jq --arg t "$(printf '%s' "$filter_tag" | tr '[:upper:]' '[:lower:]')" '
+      with_entries(select((.value.tags // []) | map(ascii_downcase) | index($t) != null))
+    ')"
+  fi
+
+  if [[ "$as_json" -eq 1 ]]; then
+    printf '%s\n' "$filtered" | jq '.'
+    return
+  fi
+
+  local count
+  count="$(printf '%s\n' "$filtered" | jq 'length')"
+  if [[ "$count" -eq 0 ]]; then
+    if [[ "$enforce" == "1" ]]; then
+      info "0 entries visible under current agent policy (configure via 'touch-otp policy set-agent-tags <Tag>')"
+    elif [[ -n "$filter_tag" ]]; then
+      info "no entries matching tag '$filter_tag'"
+    else
+      info "vault is empty (0 entries)"
+    fi
+    return
+  fi
+
+  printf '%-26s %-18s %-28s %-14s %s\n' "ALIAS" "ISSUER" "ACCOUNT" "TAGS" "NOTE"
+  printf '%-26s %-18s %-28s %-14s %s\n' "-----" "------" "-------" "----" "----"
+  printf '%s\n' "$filtered" | jq -r '
+    to_entries
+    | sort_by(.key)
+    | .[]
+    | [.key, (.value.issuer // "-"), (.value.account // "-"), ((.value.tags // []) | join(",")), (.value.note // "")]
+    | @tsv
+  ' | while IFS=$'\t' read -r alias_k issuer account tags note; do
+    printf '%-26s %-18s %-28s %-14s %s\n' "$alias_k" "$issuer" "$account" "${tags:--}" "$note"
+  done
+}
+
+cmd_reindex() {
+  require_cmd age jq python3
+  local vault_json
+  vault_json="$(decrypt_vault)"
+  local tmp_idx
+  tmp_idx="$(mktemp "${CONFIG_DIR}/.index.json.XXXXXX")"
+  TMP_FILES+=("$tmp_idx")
+
+  printf '%s\n' "$vault_json" | build_index_from_stdin > "$tmp_idx"
+
+  chmod 600 "$tmp_idx"
+  mv -f "$tmp_idx" "$INDEX_FILE"
+  local count
+  count="$(jq 'length' "$INDEX_FILE")"
+  info "rebuilt non-sensitive index ($count entries): $INDEX_FILE"
+}
+
+detect_browser_context() {
+  command -v osascript >/dev/null 2>&1 || return 0
+  osascript 2>/dev/null <<'APPLESCRIPT' || true
+set frontApp to ""
+try
+  tell application "System Events"
+    set frontApp to name of first application process whose frontmost is true
+  end tell
+end try
+
+on getChromiumURL(appName)
+  try
+    if application appName is running then
+      tell application appName
+        if (count of windows) > 0 then
+          return URL of active tab of front window
+        end if
+      end tell
+    end if
+  end try
+  return ""
+end getChromiumURL
+
+on getSafariURL()
+  try
+    if application "Safari" is running then
+      tell application "Safari"
+        if (count of windows) > 0 then
+          return URL of current tab of front window
+        end if
+      end tell
+    end if
+  end try
+  return ""
+end getSafariURL
+
+set foundURL to ""
+if frontApp is "Google Chrome" or frontApp is "Brave Browser" or frontApp is "ego lite" then
+  set foundURL to my getChromiumURL(frontApp)
+else if frontApp is "Safari" then
+  set foundURL to my getSafariURL()
+end if
+
+if foundURL is "" then
+  repeat with b in {"ego lite", "Brave Browser", "Google Chrome"}
+    set foundURL to my getChromiumURL(b as text)
+    if foundURL is not "" then exit repeat
+  end repeat
+  if foundURL is "" then set foundURL to my getSafariURL()
+end if
+
+if foundURL is not "" then
+  return frontApp & " " & foundURL
+else
+  return frontApp
+end if
+APPLESCRIPT
+}
+
+detect_active_context() {
+  local parts=()
+  local browser_ctx git_remote
+  browser_ctx="$(detect_browser_context | tr '\r\n' ' ' | xargs 2>/dev/null || true)"
+  [[ -n "$browser_ctx" ]] && parts+=("$browser_ctx")
+  if command -v git >/dev/null 2>&1; then
+    git_remote="$(git rev-parse --is-inside-work-tree >/dev/null 2>&1 && git remote get-url origin 2>/dev/null || true)"
+    [[ -n "$git_remote" ]] && parts+=("$git_remote")
+  fi
+  printf '%s' "${parts[*]:-}"
+}
+
+cmd_suggest() {
+  local context="" auto_ctx=0 as_json=0 explicit_agent=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --context)
+        [[ $# -ge 2 ]] || die "--context requires a value"
+        context="$2"; shift 2 ;;
+      --auto-context) auto_ctx=1; shift ;;
+      --agent) explicit_agent="1"; shift ;;
+      --all|--human)
+        [[ -t 0 || "${TOUCH_OTP_INTERNAL_HUMAN:-0}" == "1" ]] || die "--all/--human requires an interactive terminal"
+        explicit_agent="0"; shift ;;
+      --json) as_json=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "unknown option for suggest: $1" ;;
+    esac
+  done
+
+  require_cmd jq python3
+  [[ -f "$INDEX_FILE" ]] || die "index not found ($INDEX_FILE); run 'touch-otp reindex' first"
+
+  local enforce="0"
+  if should_enforce_agent_policy "$explicit_agent"; then
+    enforce="1"
+  fi
+
+  if [[ "$auto_ctx" -eq 1 ]]; then
+    local detected
+    detected="$(detect_active_context)"
+    if [[ -n "$detected" ]]; then
+      context="${context:+${context} }${detected}"
+    fi
+  fi
+
+  local scoped_index
+  scoped_index="$(cat "$INDEX_FILE" | filter_index_for_policy "$enforce")"
+
+  local result_json
+  result_json="$(printf '%s\n' "$scoped_index" | TOUCH_OTP_SUGGEST_CONTEXT="$context" TOUCH_OTP_POLICY_ACTIVE="$enforce" python3 -c '
+import json, os, re, sys
+
+ctx = (os.environ.get("TOUCH_OTP_SUGGEST_CONTEXT") or "").strip()
+policy_active = os.environ.get("TOUCH_OTP_POLICY_ACTIVE") == "1"
+ctx_lower = ctx.lower()
+
+index = json.load(sys.stdin)
+
+ctx_hosts = set()
+for m in re.finditer(r"https?://([^\s/]+)", ctx_lower):
+    ctx_hosts.add(m.group(1).split(":", 1)[0])
+for m in re.finditer(r"(?:^|[\s@/])([a-z0-9-]+(?:\.[a-z0-9-]+)+)(?:[:/\s]|$)", ctx_lower):
+    ctx_hosts.add(m.group(1))
+
+STOPWORDS = {"http", "https", "www", "com", "org", "net", "cn", "io", "dev", "app", "login", "signin", "auth", "ssh", "domains", "alias"}
+ctx_tokens = {t for t in re.split(r"[^a-z0-9]+", ctx_lower) if len(t) >= 2 and t not in STOPWORDS}
+
+def score_entry(alias, meta):
+    score = 0
+    reasons = []
+    domains = [d.lower() for d in (meta.get("domains") or [])]
+    issuer = (meta.get("issuer") or "").lower()
+    account = (meta.get("account") or "").lower()
+    note = (meta.get("note") or "").lower()
+    tags = [t.lower() for t in (meta.get("tags") or [])]
+    alias_l = alias.lower()
+
+    domain_hit = 0
+    for ch in ctx_hosts:
+        for d in domains:
+            if ch == d:
+                domain_hit = max(domain_hit, 100)
+            elif ch.endswith("." + d) or d.endswith("." + ch):
+                domain_hit = max(domain_hit, 80)
+    if domain_hit:
+        score += domain_hit
+        reasons.append("domain")
+
+    if ctx_lower and (alias_l == ctx_lower or alias_l in ctx_lower):
+        score += 95
+        reasons.append("alias")
+
+    if account and account in ctx_lower:
+        score += 50
+        reasons.append("account")
+
+    issuer_tokens = {t for t in re.split(r"[^a-z0-9]+", issuer) if len(t) >= 3 and t not in STOPWORDS}
+    alias_tokens = {t for t in re.split(r"[^a-z0-9]+", alias_l) if len(t) >= 3 and t not in STOPWORDS}
+    note_tokens = {t for t in re.split(r"[^a-z0-9]+", note) if len(t) >= 3 and t not in STOPWORDS}
+
+    if ctx_tokens & issuer_tokens:
+        score += 45
+        reasons.append("issuer")
+    if ctx_tokens & alias_tokens:
+        score += 30
+        reasons.append("alias_token")
+    if ctx_tokens & note_tokens:
+        score += 20
+        reasons.append("note")
+    if ctx_tokens & set(tags):
+        score += 10
+        reasons.append("tag")
+
+    return score, reasons
+
+candidates = []
+for alias, meta in index.items():
+    sc, reasons = score_entry(alias, meta)
+    candidates.append({
+        "alias": alias,
+        "score": sc,
+        "match_reasons": reasons,
+        "issuer": meta.get("issuer", ""),
+        "account": meta.get("account", ""),
+        "domains": meta.get("domains", []),
+        "tags": meta.get("tags", []),
+        "note": meta.get("note", ""),
+    })
+
+candidates.sort(key=lambda c: (-c["score"], c["alias"]))
+positive = [c for c in candidates if c["score"] > 0]
+
+if not positive:
+    ambiguous = True
+    recommended = None
+    reason = "no_match"
+elif positive[0]["score"] >= 75 and (len(positive) == 1 or positive[0]["score"] - positive[1]["score"] >= 30):
+    ambiguous = False
+    recommended = positive[0]["alias"]
+    reason = "unique_high_confidence"
+else:
+    ambiguous = True
+    recommended = positive[0]["alias"]
+    reason = "multiple_or_low_confidence"
+
+print(json.dumps({
+    "context": ctx,
+    "agent_policy_enforced": policy_active,
+    "ambiguous": ambiguous,
+    "recommended": recommended,
+    "reason": reason,
+    "candidates": candidates,
+}, ensure_ascii=False, indent=2))
+')"
+
+  if [[ "$as_json" -eq 1 ]]; then
+    printf '%s\n' "$result_json"
+    return 0
+  fi
+
+  local rec amb
+  rec="$(printf '%s\n' "$result_json" | jq -r '.recommended // ""')"
+  amb="$(printf '%s\n' "$result_json" | jq -r '.ambiguous')"
+  printf 'Context     : %s\n' "${context:-<none>}"
+  printf 'Recommended : %s (ambiguous=%s, agent_policy=%s)\n\n' "${rec:-<none>}" "$amb" "$enforce"
+  printf '%-2s %-28s %-5s %-18s %-26s %s\n' "" "ALIAS" "SCORE" "ISSUER" "ACCOUNT" "NOTE"
+  printf '%-2s %-28s %-5s %-18s %-26s %s\n' "" "-----" "-----" "------" "-------" "----"
+  printf '%s\n' "$result_json" | jq -r --arg rec "$rec" '
+    .candidates[]
+    | [(if .alias == $rec then "★" else " " end), .alias, (.score|tostring), .issuer, .account, .note]
+    | @tsv
+  ' | while IFS=$'\t' read -r star alias_k sc issuer account note; do
+    printf '%-2s %-28s %-5s %-18s %-26s %s\n' "$star" "$alias_k" "$sc" "$issuer" "$account" "$note"
+  done
+}
+
+cmd_meta() {
+  local alias_name="${1:-}"
+  [[ -n "$alias_name" ]] || die "usage: touch-otp meta <alias> [--rename <new>] [--note <text>] [--domains <csv>] [--tags <csv>]"
+  [[ "$alias_name" != "-h" && "$alias_name" != "--help" ]] || { usage; exit 0; }
+  shift
+  validate_alias "$alias_name"
+
+  local new_alias="" set_note=0 new_note="" set_domains=0 new_domains="" set_tags=0 new_tags=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --rename)
+        [[ $# -ge 2 ]] || die "--rename requires a value"
+        new_alias="$2"; shift 2 ;;
+      --note)
+        [[ $# -ge 2 ]] || die "--note requires a value"
+        set_note=1; new_note="$2"; shift 2 ;;
+      --domains)
+        [[ $# -ge 2 ]] || die "--domains requires a value"
+        set_domains=1; new_domains="$2"; shift 2 ;;
+      --tags)
+        [[ $# -ge 2 ]] || die "--tags requires a value"
+        set_tags=1; new_tags="$2"; shift 2 ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "unknown option for meta: $1" ;;
+    esac
+  done
+
+  if [[ -n "$new_alias" ]]; then
+    validate_alias "$new_alias"
+  fi
+  if [[ -z "$new_alias" && "$set_note" -eq 0 && "$set_domains" -eq 0 && "$set_tags" -eq 0 ]]; then
+    die "specify at least one of --rename, --note, --domains, or --tags"
+  fi
+
+  require_cmd age jq python3
+
+  local vault_json updated_vault
+  vault_json="$(decrypt_vault)"
+
+  updated_vault="$(printf '%s\n' "$vault_json" | \
+    TOUCH_OTP_META_ALIAS="$alias_name" \
+    TOUCH_OTP_META_RENAME="$new_alias" \
+    TOUCH_OTP_META_SET_NOTE="$set_note" \
+    TOUCH_OTP_META_NOTE="$new_note" \
+    TOUCH_OTP_META_SET_DOMAINS="$set_domains" \
+    TOUCH_OTP_META_DOMAINS="$new_domains" \
+    TOUCH_OTP_META_SET_TAGS="$set_tags" \
+    TOUCH_OTP_META_TAGS="$new_tags" \
+    python3 -c '
+import json, os, sys
+
+vault = json.load(sys.stdin)
+alias = os.environ["TOUCH_OTP_META_ALIAS"]
+if alias not in vault:
+    sys.stderr.write(f"touch-otp: error: alias '\''{alias}'\'' not found in vault\n")
+    sys.exit(1)
+
+entry = dict(vault[alias])
+if os.environ["TOUCH_OTP_META_SET_NOTE"] == "1":
+    entry["note"] = os.environ["TOUCH_OTP_META_NOTE"]
+if os.environ["TOUCH_OTP_META_SET_DOMAINS"] == "1":
+    entry["domains"] = [d.strip().lower() for d in os.environ["TOUCH_OTP_META_DOMAINS"].split(",") if d.strip()]
+if os.environ["TOUCH_OTP_META_SET_TAGS"] == "1":
+    entry["tags"] = [t.strip() for t in os.environ["TOUCH_OTP_META_TAGS"].split(",") if t.strip()]
+
+new_alias = os.environ["TOUCH_OTP_META_RENAME"]
+if new_alias and new_alias != alias:
+    if new_alias in vault:
+        sys.stderr.write(f"touch-otp: error: target alias '\''{new_alias}'\'' already exists\n")
+        sys.exit(1)
+    del vault[alias]
+    vault[new_alias] = entry
+else:
+    vault[alias] = entry
+
+print(json.dumps(vault, ensure_ascii=False))
+')"
+  unset vault_json
+
+  printf '%s\n' "$updated_vault" | write_vault_and_index_from_stdin
+  unset updated_vault
+
+  local target="${new_alias:-$alias_name}"
+  info "updated metadata for '${target}' (vault & index refreshed)"
+}
+
+cmd_pick() {
+  [[ -t 0 ]] || die "'pick' requires an interactive terminal"
+  local query="" extra_ctx="" do_copy=1
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --context)
+        [[ $# -ge 2 ]] || die "--context requires a value"
+        extra_ctx="$2"; shift 2 ;;
+      --no-copy) do_copy=0; shift ;;
+      -h|--help) usage; exit 0 ;;
+      -*) die "unknown option for pick: $1" ;;
+      *)
+        if [[ -z "$query" ]]; then
+          query="$1"; shift
+        else
+          query="${query} $1"; shift
+        fi
+        ;;
+    esac
+  done
+
+  require_cmd jq python3
+  [[ -f "$INDEX_FILE" ]] || die "index not found ($INDEX_FILE); run 'touch-otp reindex' first"
+
+  local suggest_args=(--human --auto-context --json)
+  [[ -n "$extra_ctx" ]] && suggest_args+=(--context "$extra_ctx")
+  local suggest_json
+  suggest_json="$(TOUCH_OTP_INTERNAL_HUMAN=1 cmd_suggest "${suggest_args[@]}")"
+
+  local count
+  count="$(printf '%s\n' "$suggest_json" | jq '.candidates | length')"
+  [[ "$count" -gt 0 ]] || die "vault is empty (0 entries)"
+
+  local selected_alias=""
+  if command -v fzf >/dev/null 2>&1; then
+    local allowed_tags_json preview_script rendered_lines selected_line
+    allowed_tags_json="$(get_agent_allowed_tags_json)"
+
+    # Render ANSI-styled, width-aligned rows (CJK-safe) + hidden full search blob in col 3
+    rendered_lines="$(printf '%s\n' "$suggest_json" | TOUCH_OTP_ALLOWED_TAGS="$allowed_tags_json" python3 -c '
+import json, os, sys, unicodedata
+
+data = json.load(sys.stdin)
+rec = data.get("recommended") or ""
+
+def disp_width(s):
+    w = 0
+    for ch in s:
+        w += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    return w
+
+def trunc(s, max_w):
+    if disp_width(s) <= max_w:
+        return s
+    out = []
+    w = 0
+    for ch in s:
+        cw = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+        if w + cw > max_w - 1:
+            break
+        out.append(ch)
+        w += cw
+    return "".join(out) + "…"
+
+def pad(s, width):
+    t = trunc(s, width)
+    return t + " " * max(0, width - disp_width(t))
+
+def tag_ansi(tag):
+    if not tag:
+        return " " * 10
+    low = tag.lower()
+    if low == "personal":
+        code = "38;5;78"
+    elif low.endswith("-org") or "root" in low or "admin" in low:
+        code = "38;5;215"
+    else:
+        code = "38;5;75"
+    label = f"[{tag}]"
+    return f"\033[1;{code}m{pad(label, 11)}\033[0m"
+
+for c in data.get("candidates", []):
+    alias = c.get("alias") or ""
+    issuer = c.get("issuer") or ""
+    account = c.get("account") or ""
+    note = c.get("note") or ""
+    tags = c.get("tags") or []
+    domains = c.get("domains") or []
+    primary_tag = tags[0] if tags else ""
+
+    star = "\033[1;33m★\033[0m" if alias == rec else " "
+    alias_col = f"\033[1;97m{pad(alias, 26)}\033[0m"
+    tag_col = tag_ansi(primary_tag)
+    issuer_col = f"\033[38;5;250m{pad(issuer, 18)}\033[0m"
+    sub_parts = []
+    if note:
+        sub_parts.append(note)
+    if account and account not in note:
+        sub_parts.append(account)
+    if domains:
+        sub_parts.append(" ".join(domains))
+    if disp_width(alias) > 26:
+        sub_parts.append(alias)
+    sub_text = " · ".join(sub_parts).replace("\t", " ").replace("\n", " ")
+    sub_col = f"\033[38;5;244m{sub_text}\033[0m"
+
+    display = f"{star} {alias_col} {tag_col} {issuer_col} {sub_col}"
+    print(f"{alias}\t{display}")
+')"
+
+    local rec_ctx
+    rec_ctx="$(printf '%s\n' "$suggest_json" | jq -r '.context // ""')"
+    local header_text="↑↓ 选择  ·  ⏎ Touch ID 取码复制  ·  Esc 取消"
+    if [[ -n "$rec_ctx" ]]; then
+      local rec_alias
+      rec_alias="$(printf '%s\n' "$suggest_json" | jq -r '.recommended // ""')"
+      if [[ -n "$rec_alias" ]]; then
+        header_text="★ 推荐: ${rec_alias}  ·  ↑↓ 选择  ·  ⏎ Touch ID 取码复制  ·  Esc 取消"
+      fi
+    fi
+
+    # Secret-free detail preview card (reads only index.json & policy.json; never triggers Touch ID)
+    local preview_py
+    preview_py="$(mktemp "${TMPDIR:-/tmp}/touch-otp-preview.XXXXXX.py")"
+    chmod 600 "$preview_py"
+    TMP_FILES+=("$preview_py")
+    cat > "$preview_py" <<'PY'
+import json, os, sys
+
+alias = sys.argv[1] if len(sys.argv) > 1 else ""
+idx_path = os.environ.get("TOUCH_OTP_INDEX_PATH", "")
+allowed = set(json.loads(os.environ.get("TOUCH_OTP_ALLOWED_TAGS", "[]")))
+try:
+    with open(idx_path, "r", encoding="utf-8") as f:
+        idx = json.load(f)
+except Exception:
+    idx = {}
+
+m = idx.get(alias, {})
+tags = m.get("tags") or []
+tags_l = {t.lower() for t in tags}
+agent_ok = bool(tags_l & allowed)
+
+def tag_color(tag):
+    low = tag.lower()
+    if low == "personal":
+        return "38;5;78"
+    if low.endswith("-org") or "root" in low or "admin" in low:
+        return "38;5;215"
+    return "38;5;75"
+
+print(f"\033[1;97m{alias}\033[0m")
+print("\033[38;5;240m" + "─" * 34 + "\033[0m")
+if tags:
+    styled_tags = "  ".join(f"\033[1;{tag_color(t)}m[{t}]\033[0m" for t in tags)
+    print(f"\033[38;5;245m标签 :\033[0m {styled_tags}")
+if agent_ok:
+    print("\033[38;5;245m权限 :\033[0m \033[38;5;78m✓ 本人 + AI Agent 白名单\033[0m")
+else:
+    print("\033[38;5;245m权限 :\033[0m \033[38;5;215m⊘ 仅本人可见（Agent 隔离）\033[0m")
+print(f"\033[38;5;245m平台 :\033[0m {m.get('issuer') or '-'}")
+print(f"\033[38;5;245m账号 :\033[0m {m.get('account') or '-'}")
+domains = m.get("domains") or []
+if domains:
+    dom_str = ", ".join(domains)
+    print(f"\033[38;5;245m域名 :\033[0m {dom_str}")
+note = m.get("note") or ""
+if note:
+    print(f"\033[38;5;245m备注 :\033[0m {note}")
+print()
+print("\033[38;5;242m⏎ Enter  呼出 Touch ID 取码并复制\033[0m")
+print("\033[38;5;242m⎋ Esc    取消退出\033[0m")
+PY
+
+    local preview_pos="right:40%:wrap:border-rounded"
+    local term_cols
+    term_cols="$(tput cols 2>/dev/null || echo 120)"
+    if [[ "$term_cols" -lt 100 ]]; then
+      preview_pos="down:9:wrap:border-rounded"
+    fi
+
+    selected_line="$(printf '%s\n' "$rendered_lines" | \
+      TOUCH_OTP_INDEX_PATH="$INDEX_FILE" \
+      TOUCH_OTP_ALLOWED_TAGS="$allowed_tags_json" \
+      fzf --ansi \
+          --exact \
+          --tiebreak=begin,length,index \
+          --delimiter=$'\t' \
+          --with-nth=2 \
+          --ellipsis="…" \
+          --height=55% \
+          --min-height=16 \
+          --layout=reverse \
+          --border=rounded \
+          --border-label=" touch-otp " \
+          --border-label-pos=3 \
+          --margin=0,1 \
+          --padding=0,1 \
+          --info=inline-right \
+          --prompt="🔍 " \
+          --pointer="▶" \
+          --separator="─" \
+          --header="$header_text" \
+          --header-first \
+          --preview="python3 '$preview_py' {1}" \
+          --preview-window="$preview_pos" \
+          --color="fg:#d8d8d8,bg+:#262626,fg+:#ffffff,hl:bold:#5fd7ff,hl+:bold:#5fd7ff,pointer:#5fd7ff,prompt:#5fd7ff,border:#585858,label:bold:#ffffff,header:#8a8a8a,info:#8a8a8a,separator:#444444" \
+          --query="$query" || true)"
+    [[ -n "$selected_line" ]] || exit 0
+    selected_alias="${selected_line%%$'\t'*}"
+  else
+    local aliases=()
+    local idx=1 rec
+    rec="$(printf '%s\n' "$suggest_json" | jq -r '.recommended // ""')"
+    while IFS=$'\t' read -r a tags iss acc note; do
+      local star=" "
+      [[ "$a" == "$rec" ]] && star="★"
+      printf '  %d) %s %-24s | %-10s | %-16s | %-24s | %s\n' "$idx" "$star" "$a" "$tags" "$iss" "$acc" "$note" >/dev/tty
+      aliases+=("$a")
+      idx=$((idx + 1))
+    done < <(printf '%s\n' "$suggest_json" | jq -r '.candidates[] | [.alias, ((.tags // []) | join(",")), .issuer, .account, (.note // "")] | @tsv')
+    printf 'Select [1]: ' >/dev/tty
+    local choice
+    IFS= read -r choice </dev/tty
+    choice="${choice:-1}"
+    [[ "$choice" =~ ^[0-9]+$ && "$choice" -ge 1 && "$choice" -le ${#aliases[@]} ]] || die "invalid choice: $choice"
+    selected_alias="${aliases[$((choice - 1))]}"
+  fi
+
+  local get_args=(--human "$selected_alias" --wait --meta)
+  [[ "$do_copy" -eq 1 ]] && get_args+=(--copy)
+  local meta_json code remaining pretty_code
+  meta_json="$(TOUCH_OTP_INTERNAL_HUMAN=1 cmd_get "${get_args[@]}")"
+  code="$(printf '%s\n' "$meta_json" | jq -r '.code')"
+  remaining="$(printf '%s\n' "$meta_json" | jq -r '.remaining')"
+  if [[ "${#code}" -eq 6 ]]; then
+    pretty_code="${code:0:3} ${code:3:3}"
+  else
+    pretty_code="$code"
+  fi
+
+  if [[ "$do_copy" -eq 1 ]]; then
+    printf '\033[1;32m✓\033[0m \033[1m%s\033[0m  →  \033[1;36m%s\033[0m  \033[2m(已复制剪贴板 · 剩余 %ss)\033[0m\n' "$selected_alias" "$pretty_code" "$remaining" >&2
+  else
+    printf '%s\n' "$code"
+  fi
+}
+
+cmd_gui_pick() {
+  [[ -f "$INDEX_FILE" ]] || die "index not found ($INDEX_FILE); run 'touch-otp reindex' first"
+
+  # Prefer the native Swift Spotlight-style floating search palette when installed.
+  local native_picker="${CONFIG_DIR}/touch-otp-hotkey"
+  if [[ -x "$native_picker" && "${TOUCH_OTP_FORCE_APPLESCRIPT:-0}" != "1" ]]; then
+    local cli_exec
+    cli_exec="$(command -v touch-otp 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
+    exec "$native_picker" --pick-once --exec "$cli_exec"
+  fi
+
+  require_cmd osascript jq python3 pbcopy
+
+  local browser_ctx suggest_json
+  browser_ctx="$(detect_browser_context | tr '\r\n' ' ' | xargs 2>/dev/null || true)"
+  suggest_json="$(TOUCH_OTP_INTERNAL_HUMAN=1 cmd_suggest --human --context "$browser_ctx" --json)"
+
+  local count
+  count="$(printf '%s\n' "$suggest_json" | jq '.candidates | length')"
+  [[ "$count" -gt 0 ]] || die "vault is empty (0 entries)"
+
+  local chosen
+  chosen="$(printf '%s\n' "$suggest_json" | python3 -c '
+import json, subprocess, sys
+
+data = json.load(sys.stdin)
+rec = data.get("recommended") or ""
+items = []
+alias_by_label = {}
+default_label = None
+for c in data["candidates"]:
+    alias_val = c.get("alias") or ""
+    issuer_val = c.get("issuer") or ""
+    account_val = c.get("account") or ""
+    note_val = c.get("note") or ""
+    tags_list = c.get("tags") or []
+    star = "★ " if alias_val == rec else "  "
+    tags = "[" + ",".join(tags_list) + "] " if tags_list else ""
+    note = " · " + note_val if note_val else ""
+    label = f"{star}{tags}{alias_val} — {issuer_val} ({account_val}){note}"
+    items.append(label)
+    alias_by_label[label] = alias_val
+    alias_by_label[label.strip()] = alias_val
+    if alias_val == rec:
+        default_label = label
+if not default_label and items:
+    default_label = items[0]
+
+def as_str(s):
+    return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+
+as_items = ", ".join(as_str(i) for i in items)
+prompt = "选择动态口令（回车直接取默认推荐，按 Touch ID 复制到剪贴板）："
+script = (
+    "tell application \"System Events\"\n"
+    "  activate\n"
+    f"  set itemList to {{{as_items}}}\n"
+    f"  set chosen to choose from list itemList with title \"touch-otp\" with prompt {as_str(prompt)} default items {{{as_str(default_label)}}} OK button name \"Touch ID 取码\" cancel button name \"取消\"\n"
+    "end tell\n"
+    "if chosen is false then\n"
+    "  return \"\"\n"
+    "else\n"
+    "  return item 1 of chosen\n"
+    "end if\n"
+)
+r = subprocess.run(["osascript", "-e", script], text=True, capture_output=True)
+sel = r.stdout.rstrip("\r\n")
+print(alias_by_label.get(sel) or alias_by_label.get(sel.strip(), ""))
+')"
+
+  [[ -n "$chosen" ]] || exit 0
+
+  local meta_json remaining
+  meta_json="$(TOUCH_OTP_INTERNAL_HUMAN=1 cmd_get --human "$chosen" --wait --copy --meta)"
+  remaining="$(printf '%s\n' "$meta_json" | jq -r '.remaining')"
+
+  # Never show the actual 6-digit code in notification banners (safe during screen sharing).
+  osascript -e "display notification \"验证码已复制到剪贴板（有效期 ${remaining}s），直接 Cmd+V 粘贴\" with title \"touch-otp · ${chosen}\"" 2>/dev/null || true
+}
+
+cmd_hotkey() {
+  local action="${1:-status}"
+  if [[ $# -gt 0 ]]; then
+    shift
+  fi
+
+  local label="io.github.d3nb.touch-otp.hotkey"
+  local bin_path="${CONFIG_DIR}/touch-otp-hotkey"
+  local log_path="${CONFIG_DIR}/hotkey.log"
+  local plist_dir="${HOME}/Library/LaunchAgents"
+  local plist_path="${plist_dir}/${label}.plist"
+  local uid
+  uid="$(id -u)"
+
+  case "$action" in
+    status)
+      local key_combo="(not configured)" pid_line="(not running)"
+      if [[ -f "$plist_path" ]]; then
+        key_combo="$(python3 - "$plist_path" <<'PY'
+import plistlib, sys
+with open(sys.argv[1], "rb") as f:
+    d = plistlib.load(f)
+args = d.get("ProgramArguments", [])
+if "--key" in args:
+    i = args.index("--key")
+    if i + 1 < len(args):
+        print(args[i + 1])
+PY
+)"
+      fi
+      if launchctl print "gui/${uid}/${label}" >/dev/null 2>&1; then
+        local live_pid
+        live_pid="$(launchctl print "gui/${uid}/${label}" 2>/dev/null | awk '/pid =/{print $3; exit}')"
+        pid_line="running (pid ${live_pid:-active})"
+      fi
+      printf 'Hotkey label : %s\n' "$label"
+      printf 'Key combo    : %s\n' "${key_combo:-"(not configured)"}"
+      printf 'Binary       : %s (%s)\n' "$bin_path" "$([[ -x "$bin_path" ]] && echo present || echo missing)"
+      printf 'LaunchAgent  : %s (%s)\n' "$plist_path" "$([[ -f "$plist_path" ]] && echo present || echo missing)"
+      printf 'Service      : %s\n' "$pid_line"
+      ;;
+    install)
+      local key_combo="ctrl+opt+o"
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --key)
+            [[ $# -ge 2 ]] || die "--key requires a value (e.g. cmd+shift+f12)"
+            key_combo="$2"; shift 2 ;;
+          *)
+            die "unknown option for hotkey install: $1" ;;
+        esac
+      done
+
+      [[ "$(uname -s)" == "Darwin" ]] || die "hotkey daemon is only supported on macOS"
+      command -v swiftc >/dev/null 2>&1 || die "missing swiftc; install Xcode Command Line Tools via: xcode-select --install"
+      require_cmd python3 launchctl
+
+      local script_real repo_root swift_src cli_exec
+      script_real="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "${BASH_SOURCE[0]}")"
+      repo_root="$(cd "$(dirname "$script_real")/.." && pwd)"
+      swift_src="${repo_root}/hotkey/touch-otp-hotkey.swift"
+      [[ -f "$swift_src" ]] || die "hotkey source not found: $swift_src"
+
+      cli_exec="$(command -v touch-otp 2>/dev/null || printf '%s' "$script_real")"
+      mkdir -p "$CONFIG_DIR" "$plist_dir"
+      chmod 700 "$CONFIG_DIR"
+
+      info "compiling native macOS hotkey helper..."
+      local tmp_bin="${bin_path}.tmp.$$"
+      TMP_FILES+=("$tmp_bin")
+      swiftc -O -framework AppKit -framework Carbon "$swift_src" -o "$tmp_bin"
+      chmod 700 "$tmp_bin"
+
+      # Validate key combo before replacing active binary or LaunchAgent
+      "$tmp_bin" --key "$key_combo" --check >/dev/null
+      mv -f "$tmp_bin" "$bin_path"
+
+      python3 - "$plist_path" "$label" "$bin_path" "$key_combo" "$cli_exec" "$log_path" <<'PY'
+import plistlib, sys
+plist_path, label, bin_path, key_combo, cli_exec, log_path = sys.argv[1:7]
+data = {
+    "Label": label,
+    "ProgramArguments": [bin_path, "--key", key_combo, "--exec", cli_exec],
+    "RunAtLoad": True,
+    "KeepAlive": True,
+    "LimitLoadToSessionType": "Aqua",
+    "StandardOutPath": log_path,
+    "StandardErrorPath": log_path,
+}
+with open(plist_path, "wb") as f:
+    plistlib.dump(data, f)
+PY
+      chmod 644 "$plist_path"
+
+      launchctl bootout "gui/${uid}/${label}" >/dev/null 2>&1 || true
+      local tries=0
+      while launchctl print "gui/${uid}/${label}" >/dev/null 2>&1 && [[ "$tries" -lt 20 ]]; do
+        sleep 0.1
+        tries=$((tries + 1))
+      done
+      sleep 0.2
+      launchctl bootstrap "gui/${uid}" "$plist_path"
+      sleep 0.3
+
+      if launchctl print "gui/${uid}/${label}" >/dev/null 2>&1; then
+        local live_pid
+        live_pid="$(launchctl print "gui/${uid}/${label}" 2>/dev/null | awk '/pid =/{print $3; exit}')"
+        info "global hotkey active: ${key_combo} (pid ${live_pid:-running})"
+      else
+        die "LaunchAgent failed to start; inspect ${log_path}"
+      fi
+      ;;
+    uninstall)
+      launchctl bootout "gui/${uid}/${label}" >/dev/null 2>&1 || true
+      rm -f "$plist_path" "$bin_path" "$log_path"
+      info "global hotkey LaunchAgent stopped and removed"
+      ;;
+    *)
+      die "unknown hotkey action: $action (use: install, status, uninstall)"
+      ;;
+  esac
+}
+
+cmd_get() {
+  local alias_name="" wait_next=0 min_remaining=5 as_meta=0 do_copy=0 quiet=0 explicit_agent=""
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -w|--wait) wait_next=1; shift ;;
+      --min-remaining)
+        [[ $# -ge 2 ]] || die "--min-remaining requires a number"
+        min_remaining="$2"; shift 2 ;;
+      --meta) as_meta=1; shift ;;
+      -c|--copy) do_copy=1; shift ;;
+      -q|--quiet) quiet=1; shift ;;
+      --agent) explicit_agent="1"; shift ;;
+      --human)
+        [[ -t 0 || "${TOUCH_OTP_INTERNAL_HUMAN:-0}" == "1" ]] || die "--human requires an interactive terminal"
+        explicit_agent="0"; shift ;;
+      -h|--help) usage; exit 0 ;;
+      -*) die "unknown option for get: $1" ;;
+      *)
+        if [[ -z "$alias_name" ]]; then
+          alias_name="$1"; shift
+        else
+          die "unexpected extra argument: $1"
+        fi
+        ;;
+    esac
+  done
+
+  [[ -n "$alias_name" ]] || die "usage: touch-otp get <alias> [--wait] [--meta] [--copy]"
+  validate_alias "$alias_name"
+  [[ "$min_remaining" =~ ^[0-9]+$ ]] || die "--min-remaining must be a non-negative integer"
+
+  require_cmd age oathtool jq
+
+  local enforce="0"
+  if should_enforce_agent_policy "$explicit_agent"; then
+    enforce="1"
+  fi
+
+  # Fast check against index.json (also enforces Agent tag allowlist BEFORE Touch ID!).
+  if [[ -f "$INDEX_FILE" ]]; then
+    if ! jq -e --arg a "$alias_name" 'has($a)' "$INDEX_FILE" >/dev/null 2>&1; then
+      if [[ "$enforce" == "1" ]]; then
+        die "alias '$alias_name' is not available under current agent policy"
+      fi
+      local available
+      available="$(jq -r 'keys | join(", ")' "$INDEX_FILE" 2>/dev/null || true)"
+      die "alias '$alias_name' not found in index (available: ${available:-none}; if out of date run 'touch-otp reindex')"
+    fi
+    if [[ "$enforce" == "1" ]]; then
+      local allowed_json
+      allowed_json="$(get_agent_allowed_tags_json)"
+      if ! jq -e --arg a "$alias_name" --argjson allowed "$allowed_json" '
+        (.[$a].tags // []) | map(tostring | ascii_downcase)
+        | any(.[]; . as $x | ($allowed | index($x)) != null)
+      ' "$INDEX_FILE" >/dev/null 2>&1; then
+        die "policy denied: alias '$alias_name' is not in agent_allowed_tags (human must enter manually via touch-otp pick/gui-pick)"
+      fi
+    fi
+  elif [[ "$enforce" == "1" ]]; then
+    die "index not found ($INDEX_FILE); refusing agent get without policy-verifiable index (run 'touch-otp reindex')"
+  fi
+
+  local vault_json
+  vault_json="$(decrypt_vault)"
+
+  if ! printf '%s\n' "$vault_json" | jq -e --arg a "$alias_name" 'has($a)' >/dev/null; then
+    local available
+    available="$(printf '%s\n' "$vault_json" | jq -r 'keys | join(", ")')"
+    die "alias '$alias_name' not found in vault (available: ${available:-none})"
+  fi
+
+  # Double-check policy against decrypted vault entry as defense in depth.
+  if [[ "$enforce" == "1" ]]; then
+    local allowed_json
+    allowed_json="$(get_agent_allowed_tags_json)"
+    if ! printf '%s\n' "$vault_json" | jq -e --arg a "$alias_name" --argjson allowed "$allowed_json" '
+      (.[$a].tags // []) | map(tostring | ascii_downcase)
+      | any(.[]; . as $x | ($allowed | index($x)) != null)
+    ' >/dev/null 2>&1; then
+      unset vault_json
+      die "policy denied: alias '$alias_name' is not in agent_allowed_tags"
+    fi
+  fi
+
+  local digits period algorithm secret
+  digits="$(printf '%s\n' "$vault_json" | jq -r --arg a "$alias_name" '.[$a].digits // 6')"
+  period="$(printf '%s\n' "$vault_json" | jq -r --arg a "$alias_name" '.[$a].period // 30')"
+  algorithm="$(printf '%s\n' "$vault_json" | jq -r --arg a "$alias_name" '.[$a].algorithm // "sha1"' | tr '[:upper:]' '[:lower:]')"
+  secret="$(printf '%s\n' "$vault_json" | jq -r --arg a "$alias_name" '.[$a].secret // ""' | tr -d '[:space:]-' | tr '[:lower:]' '[:upper:]')"
+
+  unset vault_json
+
+  [[ -n "$secret" ]] || die "entry '$alias_name' has an empty secret"
+  [[ "$digits" =~ ^[0-9]+$ ]] || die "invalid digits for '$alias_name': $digits"
+  [[ "$period" =~ ^[0-9]+$ && "$period" -gt 0 ]] || die "invalid period for '$alias_name': $period"
+  case "$algorithm" in
+    sha1|sha256|sha512) ;;
+    *) die "unsupported TOTP algorithm for '$alias_name': $algorithm" ;;
+  esac
+
+  local now remaining
+  now="$(date +%s)"
+  remaining=$(( period - (now % period) ))
+
+  if [[ "$wait_next" -eq 1 && "$remaining" -lt "$min_remaining" ]]; then
+    info "only ${remaining}s left in current window; waiting $((remaining + 1))s for fresh code..."
+    sleep $((remaining + 1))
+    now="$(date +%s)"
+    remaining=$(( period - (now % period) ))
+  fi
+
+  local code
+  code="$(printf '%s\n' "$secret" | oathtool --totp="$algorithm" --base32 --digits="$digits" --time-step-size="${period}s" -)"
+  unset secret
+
+  [[ -n "$code" ]] || die "oathtool failed to generate code"
+
+  if [[ "$do_copy" -eq 1 ]]; then
+    require_cmd pbcopy
+    printf '%s' "$code" | pbcopy
+    info "copied code for '$alias_name' to clipboard (valid ~${remaining}s)"
+  fi
+
+  if [[ "$quiet" -eq 1 ]]; then
+    return
+  fi
+
+  if [[ "$as_meta" -eq 1 ]]; then
+    jq -n \
+      --arg alias "$alias_name" \
+      --arg code "$code" \
+      --argjson remaining "$remaining" \
+      --argjson period "$period" \
+      --argjson digits "$digits" \
+      '{alias: $alias, code: $code, remaining: $remaining, period: $period, digits: $digits}'
+  else
+    printf '%s\n' "$code"
+  fi
+}
+
+cmd_add() {
+  local alias_name="${1:-}"
+  [[ -n "$alias_name" ]] || die "usage: touch-otp add <alias>"
+  [[ "$alias_name" != "-h" && "$alias_name" != "--help" ]] || { usage; exit 0; }
+  validate_alias "$alias_name"
+
+  require_cmd age oathtool jq python3
+
+  [[ -t 0 && -r /dev/tty ]] || die "'add' requires an interactive terminal (never pass TOTP seeds via command args or non-interactive pipes)"
+
+  local raw_input parsed_json issuer account tags_csv note digits period algorithm secret test_code
+  printf 'Enter Base32 secret or otpauth://totp/... URI (hidden): ' >/dev/tty
+  IFS= read -rs raw_input </dev/tty
+  printf '\n' >/dev/tty
+  [[ -n "$raw_input" ]] || die "empty input aborted"
+
+  parsed_json="$(printf '%s\n' "$raw_input" | python3 -c '
+import json, re, sys, urllib.parse
+
+raw = sys.stdin.readline().strip()
+issuer = ""
+account = ""
+digits = 6
+period = 30
+algorithm = "sha1"
+secret = ""
+
+if raw.lower().startswith("otpauth://"):
+    u = urllib.parse.urlparse(raw)
+    if u.netloc.lower() != "totp":
+        sys.stderr.write("only otpauth://totp/... URIs are supported\n")
+        sys.exit(1)
+    qs = urllib.parse.parse_qs(u.query)
+    secret = (qs.get("secret", [""])[0] or "").strip()
+    issuer = (qs.get("issuer", [""])[0] or "").strip()
+    label = urllib.parse.unquote(u.path.lstrip("/"))
+    if ":" in label:
+        lbl_issuer, lbl_account = label.split(":", 1)
+        if not issuer:
+            issuer = lbl_issuer.strip()
+        account = lbl_account.strip()
+    else:
+        account = label.strip()
+    if "digits" in qs:
+        digits = int(qs["digits"][0])
+    if "period" in qs:
+        period = int(qs["period"][0])
+    if "algorithm" in qs:
+        algorithm = qs["algorithm"][0].strip().lower()
+else:
+    secret = raw
+
+secret = re.sub(r"[\s-]+", "", secret).upper()
+if not secret or not re.fullmatch(r"[A-Z2-7]+=*", secret):
+    sys.stderr.write("invalid Base32 TOTP secret\n")
+    sys.exit(1)
+if algorithm not in ("sha1", "sha256", "sha512"):
+    sys.stderr.write(f"unsupported algorithm: {algorithm}\n")
+    sys.exit(1)
+if digits not in (6, 7, 8) or period <= 0:
+    sys.stderr.write("invalid digits or period\n")
+    sys.exit(1)
+
+print(json.dumps({
+    "issuer": issuer,
+    "account": account,
+    "secret": secret,
+    "digits": digits,
+    "period": period,
+    "algorithm": algorithm,
+}))
+')"
+  unset raw_input
+
+  secret="$(printf '%s\n' "$parsed_json" | jq -r '.secret')"
+  digits="$(printf '%s\n' "$parsed_json" | jq -r '.digits')"
+  period="$(printf '%s\n' "$parsed_json" | jq -r '.period')"
+  algorithm="$(printf '%s\n' "$parsed_json" | jq -r '.algorithm')"
+
+  test_code="$(printf '%s\n' "$secret" | oathtool --totp="$algorithm" --base32 --digits="$digits" --time-step-size="${period}s" -)" \
+    || die "failed to validate secret with oathtool"
+  unset secret
+
+  local default_issuer default_account
+  default_issuer="$(printf '%s\n' "$parsed_json" | jq -r '.issuer')"
+  default_account="$(printf '%s\n' "$parsed_json" | jq -r '.account')"
+
+  printf 'Issuer [%s]: ' "$default_issuer" >/dev/tty
+  IFS= read -r issuer </dev/tty
+  issuer="${issuer:-$default_issuer}"
+
+  printf 'Account [%s]: ' "$default_account" >/dev/tty
+  IFS= read -r account </dev/tty
+  account="${account:-$default_account}"
+
+  printf 'Tags (comma-separated, e.g. Personal,Work): ' >/dev/tty
+  IFS= read -r tags_csv </dev/tty
+
+  printf 'Note (optional, supports domains:a.com,b.com): ' >/dev/tty
+  IFS= read -r note </dev/tty
+
+  local entry_json
+  entry_json="$(printf '%s\n' "$parsed_json" | jq \
+    --arg alias "$alias_name" \
+    --arg issuer "$issuer" \
+    --arg account "$account" \
+    --arg tags_csv "$tags_csv" \
+    --arg note "$note" \
+    '{alias: $alias, entry: (. + {
+      issuer: $issuer,
+      account: $account,
+      tags: ($tags_csv | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))),
+      note: $note
+    })}')"
+  unset parsed_json
+
+  local existing_vault="{}"
+  if [[ -f "$VAULT_FILE" ]]; then
+    info "touch ID required to merge into existing vault..."
+    existing_vault="$(decrypt_vault)"
+  fi
+
+  local merged_vault
+  merged_vault="$({
+    printf '%s\n' "$existing_vault"
+    printf '%s\n' "$entry_json"
+  } | jq -s '.[0] + {(.[1].alias): .[1].entry}')"
+  unset existing_vault entry_json
+
+  printf '%s\n' "$merged_vault" | write_vault_and_index_from_stdin
+  unset merged_vault
+
+  info "saved '$alias_name' (issuer='${issuer}', account='${account}', ${digits} digits / ${period}s; verified code len=${#test_code})"
+}
+
+cmd_remove() {
+  local alias_name="${1:-}"
+  [[ -n "$alias_name" ]] || die "usage: touch-otp remove <alias>"
+  [[ "$alias_name" != "-h" && "$alias_name" != "--help" ]] || { usage; exit 0; }
+  validate_alias "$alias_name"
+
+  require_cmd age jq
+
+  local vault_json
+  vault_json="$(decrypt_vault)"
+
+  if ! printf '%s\n' "$vault_json" | jq -e --arg a "$alias_name" 'has($a)' >/dev/null; then
+    die "alias '$alias_name' not found in vault"
+  fi
+
+  local updated_vault
+  updated_vault="$(printf '%s\n' "$vault_json" | jq --arg a "$alias_name" 'del(.[$a])')"
+  unset vault_json
+
+  printf '%s\n' "$updated_vault" | write_vault_and_index_from_stdin
+  unset updated_vault
+
+  info "removed '$alias_name' from vault and updated index"
+}
+
+cmd_sync() {
+  local project_id="" project_name="totp-archive" merge_mode=0 dry_run=0 allow_empty=0
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --project-id)
+        [[ $# -ge 2 ]] || die "--project-id requires a value"
+        project_id="$2"; shift 2 ;;
+      --project-name)
+        [[ $# -ge 2 ]] || die "--project-name requires a value"
+        project_name="$2"; shift 2 ;;
+      --merge) merge_mode=1; shift ;;
+      --dry-run) dry_run=1; shift ;;
+      --allow-empty) allow_empty=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "unknown option for sync: $1" ;;
+    esac
+  done
+
+  require_cmd age bws jq python3
+
+  local daily_token="${BWS_ACCESS_TOKEN:-}"
+  unset BWS_ACCESS_TOKEN
+
+  local archive_token="${TOUCH_OTP_ARCHIVE_BWS_TOKEN:-}"
+  if [[ -z "$archive_token" ]]; then
+    [[ -t 0 && -r /dev/tty ]] || die "set one-shot TOUCH_OTP_ARCHIVE_BWS_TOKEN or run 'touch-otp sync' in an interactive terminal"
+    printf 'Enter isolated BWS token for project "%s" (hidden): ' "$project_name" >/dev/tty
+    IFS= read -rs archive_token </dev/tty
+    printf '\n' >/dev/tty
+  fi
+
+  [[ -n "$archive_token" ]] || die "empty BWS archive token"
+  if [[ -n "$daily_token" && "$archive_token" == "$daily_token" ]]; then
+    unset daily_token archive_token
+    die "security policy violation: refusing to reuse daily BWS_ACCESS_TOKEN for TOTP archive sync"
+  fi
+  unset daily_token
+
+  if [[ -z "$project_id" ]]; then
+    local projects_json
+    projects_json="$(BWS_ACCESS_TOKEN="$archive_token" bws project list --output json)" \
+      || die "failed to list bws projects with archive token"
+    project_id="$(printf '%s\n' "$projects_json" | jq -r --arg name "$project_name" '
+      [.[] | select(.name == $name)] | if length == 1 then .[0].id else "" end
+    ')"
+    if [[ -z "$project_id" ]]; then
+      local seen
+      seen="$(printf '%s\n' "$projects_json" | jq -r '[.[].name] | join(", ")')"
+      unset archive_token
+      die "could not uniquely locate BWS project '$project_name' (visible projects: ${seen:-none}; use --project-id)"
+    fi
+  fi
+
+  local secrets_json
+  secrets_json="$(BWS_ACCESS_TOKEN="$archive_token" bws secret list "$project_id" --output json)" \
+    || { unset archive_token; die "failed to list secrets in BWS project '$project_id'"; }
+  unset archive_token
+
+  local synced_vault
+  synced_vault="$(printf '%s\n' "$secrets_json" | python3 -c '
+import json, re, sys, urllib.parse
+
+secrets = json.load(sys.stdin)
+vault = {}
+skipped = []
+
+def norm_alias(name):
+    s = name.strip()
+    s = re.sub(r"^(?:[A-Z0-9]+_)?TOTP[_-]", "", s, flags=re.I)
+    s = s.lower().replace("_", "-")
+    s = re.sub(r"[^a-z0-9._:@/-]+", "-", s).strip("-")
+    return s
+
+def parse_otpauth(uri):
+    u = urllib.parse.urlparse(uri.strip())
+    if u.scheme.lower() != "otpauth" or u.netloc.lower() != "totp":
+        return None
+    qs = urllib.parse.parse_qs(u.query)
+    secret = re.sub(r"[\s-]+", "", (qs.get("secret", [""])[0] or "")).upper()
+    if not secret:
+        return None
+    issuer = (qs.get("issuer", [""])[0] or "").strip()
+    label = urllib.parse.unquote(u.path.lstrip("/"))
+    account = ""
+    if ":" in label:
+        li, la = label.split(":", 1)
+        issuer = issuer or li.strip()
+        account = la.strip()
+    else:
+        account = label.strip()
+    return {
+        "issuer": issuer,
+        "account": account,
+        "secret": secret,
+        "digits": int(qs.get("digits", ["6"])[0]),
+        "period": int(qs.get("period", ["30"])[0]),
+        "algorithm": (qs.get("algorithm", ["sha1"])[0] or "sha1").lower(),
+        "tags": [],
+        "note": "",
+    }
+
+def clean_entry(obj, fallback_note=""):
+    secret = re.sub(r"[\s-]+", "", str(obj.get("secret", ""))).upper()
+    if not secret or not re.fullmatch(r"[A-Z2-7]+=*", secret):
+        return None
+    algo = str(obj.get("algorithm") or "sha1").strip().lower()
+    if algo not in ("sha1", "sha256", "sha512"):
+        algo = "sha1"
+    return {
+        "issuer": str(obj.get("issuer") or ""),
+        "account": str(obj.get("account") or ""),
+        "secret": secret,
+        "digits": int(obj.get("digits") or 6),
+        "period": int(obj.get("period") or 30),
+        "algorithm": algo,
+        "tags": list(obj.get("tags") or []),
+        "note": str(obj.get("note") or fallback_note or ""),
+    }
+
+for item in secrets:
+    key = str(item.get("key") or "")
+    val = str(item.get("value") or "").strip()
+    note = str(item.get("note") or "")
+    if not val:
+        skipped.append(key)
+        continue
+    if val.lower().startswith("otpauth://"):
+        parsed = parse_otpauth(val)
+        if parsed:
+            if note and not parsed["note"]:
+                parsed["note"] = note
+            alias = norm_alias(key)
+            if alias:
+                vault[alias] = parsed
+                continue
+        skipped.append(key)
+        continue
+    try:
+        data = json.loads(val)
+    except Exception:
+        skipped.append(key)
+        continue
+    if isinstance(data, dict) and isinstance(data.get("secret"), str):
+        alias = str(data.get("alias") or "").strip() or norm_alias(key)
+        entry = clean_entry(data, fallback_note=note)
+        if alias and entry:
+            vault[alias] = entry
+        else:
+            skipped.append(key)
+    elif isinstance(data, dict):
+        matched_any = False
+        for sub_alias, sub_obj in data.items():
+            if isinstance(sub_obj, dict) and isinstance(sub_obj.get("secret"), str):
+                entry = clean_entry(sub_obj, fallback_note=note)
+                if entry:
+                    vault[str(sub_alias)] = entry
+                    matched_any = True
+        if not matched_any:
+            skipped.append(key)
+    else:
+        skipped.append(key)
+
+if skipped:
+    sys.stderr.write(f"touch-otp: skipped non-TOTP BWS entries: {skipped}\n")
+
+print(json.dumps(vault, ensure_ascii=False))
+')"
+  unset secrets_json
+
+  local count
+  count="$(printf '%s\n' "$synced_vault" | jq 'length')"
+
+  if [[ "$count" -eq 0 && "$allow_empty" -ne 1 ]]; then
+    unset synced_vault
+    die "BWS project '$project_name' ($project_id) yielded 0 valid TOTP entries; refusing to overwrite vault (pass --allow-empty to force)"
+  fi
+
+  if [[ "$dry_run" -eq 1 ]]; then
+    info "dry-run: would sync $count entries from BWS project '$project_name' ($project_id):"
+    printf '%s\n' "$synced_vault" | build_index_from_stdin
+    unset synced_vault
+    return 0
+  fi
+
+  local final_vault="$synced_vault"
+  if [[ "$merge_mode" -eq 1 && -f "$VAULT_FILE" ]]; then
+    info "touch ID required to merge with existing local vault..."
+    local existing_vault
+    existing_vault="$(decrypt_vault)"
+    final_vault="$({
+      printf '%s\n' "$existing_vault"
+      printf '%s\n' "$synced_vault"
+    } | jq -s '.[0] * .[1]')"
+    unset existing_vault
+  fi
+  unset synced_vault
+
+  printf '%s\n' "$final_vault" | write_vault_and_index_from_stdin
+  local final_count
+  final_count="$(printf '%s\n' "$final_vault" | jq 'length')"
+  unset final_vault
+
+  info "synced $count entries from BWS '$project_name' (vault total: $final_count entries)"
+}
+
+cmd_import() {
+  local src_file="" merge_mode=0 dry_run=0 delete_source=0 allow_empty=0
+  local include_tags="" exclude_tags=""
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --tag)
+        [[ $# -ge 2 ]] || die "--tag requires a value"
+        include_tags="${include_tags:+${include_tags},}$2"; shift 2 ;;
+      --exclude-tag)
+        [[ $# -ge 2 ]] || die "--exclude-tag requires a value"
+        exclude_tags="${exclude_tags:+${exclude_tags},}$2"; shift 2 ;;
+      --merge) merge_mode=1; shift ;;
+      --dry-run) dry_run=1; shift ;;
+      --delete-source) delete_source=1; shift ;;
+      --allow-empty) allow_empty=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      -*)
+        if [[ "$1" == "-" && -z "$src_file" ]]; then
+          src_file="-"; shift
+        else
+          die "unknown option for import: $1"
+        fi
+        ;;
+      *)
+        if [[ -z "$src_file" ]]; then
+          src_file="$1"; shift
+        else
+          die "unexpected extra argument for import: $1"
+        fi
+        ;;
+    esac
+  done
+
+  [[ -n "$src_file" ]] || die "usage: touch-otp import <file|-> [--tag <tag>] [--exclude-tag <tag>] [--merge] [--dry-run] [--delete-source]"
+  if [[ "$src_file" != "-" && ! -f "$src_file" ]]; then
+    die "import file not found: $src_file"
+  fi
+
+  require_cmd age jq python3
+
+  local raw_lines
+  if [[ "$src_file" == "-" ]]; then
+    raw_lines="$(cat)"
+  else
+    raw_lines="$(cat "$src_file")"
+  fi
+
+  local imported_vault
+  imported_vault="$(printf '%s\n' "$raw_lines" | TOUCH_OTP_IMPORT_TAGS="$include_tags" TOUCH_OTP_EXCLUDE_TAGS="$exclude_tags" python3 -c '
+import json, os, re, sys, urllib.parse
+
+inc_tags = {t.strip().lower() for t in os.environ.get("TOUCH_OTP_IMPORT_TAGS", "").split(",") if t.strip()}
+exc_tags = {t.strip().lower() for t in os.environ.get("TOUCH_OTP_EXCLUDE_TAGS", "").split(",") if t.strip()}
+
+def slugify(text):
+    return re.sub(r"[^A-Za-z0-9]+", "-", (text or "").strip().lower()).strip("-")
+
+def derive_alias(issuer, account, note, tags, used):
+    # 1) Explicit alias:<name> directive in note takes highest priority
+    m = re.search(r"(?:^|\s)alias:([A-Za-z0-9._:@/-]{1,128})(?:\s|$)", note or "")
+    if m:
+        base = m.group(1)
+    else:
+        parts = []
+        tag_prefix = slugify(tags[0]) if tags else ""
+        # Shorten hostname-like issuer (e.g. gitlab.example.com -> gitlab) when redundant
+        iss_raw = (issuer or "").strip()
+        iss = slugify(iss_raw.split(".")[0] if "." in iss_raw and " " not in iss_raw else iss_raw)
+        acc_short = slugify((account or "").split("@")[0])
+        if tag_prefix and not iss.startswith(tag_prefix):
+            parts.append(tag_prefix)
+        if iss:
+            parts.append(iss)
+        if acc_short and acc_short not in iss and acc_short != tag_prefix:
+            parts.append(acc_short)
+        base = "-".join(p for p in parts if p) or "totp"
+    alias = base
+    n = 2
+    while alias in used:
+        alias = f"{base}-{n}"
+        n += 1
+    used.add(alias)
+    return alias
+
+vault = {}
+used_aliases = set()
+skipped_trashed = 0
+skipped_filter = 0
+skipped_invalid = 0
+
+for line in sys.stdin:
+    raw = line.strip()
+    if not raw or raw.startswith("#"):
+        continue
+    if not raw.lower().startswith("otpauth://"):
+        skipped_invalid += 1
+        continue
+    u = urllib.parse.urlparse(raw)
+    if u.netloc.lower() != "totp":
+        skipped_invalid += 1
+        continue
+    qs = urllib.parse.parse_qs(u.query)
+    secret = re.sub(r"[\s-]+", "", (qs.get("secret", [""])[0] or "")).upper()
+    if not secret or not re.fullmatch(r"[A-Z2-7]+=*", secret):
+        skipped_invalid += 1
+        continue
+
+    issuer = (qs.get("issuer", [""])[0] or "").strip()
+    label = urllib.parse.unquote(u.path.lstrip("/"))
+    account = ""
+    if ":" in label:
+        li, la = label.split(":", 1)
+        issuer = issuer or li.strip()
+        account = la.strip()
+    else:
+        account = label.strip()
+
+    digits = int(qs.get("digits", ["6"])[0])
+    period = int(qs.get("period", ["30"])[0])
+    algo = (qs.get("algorithm", ["sha1"])[0] or "sha1").strip().lower()
+    if algo not in ("sha1", "sha256", "sha512"):
+        algo = "sha1"
+
+    tags = []
+    note = (qs.get("note", [""])[0] or "").strip()
+    trashed = False
+
+    cd_raw = qs.get("codeDisplay", [""])[0]
+    if cd_raw:
+        try:
+            cd = json.loads(cd_raw)
+            if isinstance(cd, dict):
+                if cd.get("trashed") is True:
+                    trashed = True
+                if isinstance(cd.get("tags"), list):
+                    tags.extend(str(t).strip() for t in cd["tags"] if str(t).strip())
+                if cd.get("note") and not note:
+                    note = str(cd["note"]).strip()
+        except Exception:
+            pass
+
+    for tv in qs.get("tags", []):
+        for part in tv.split(","):
+            if part.strip():
+                tags.append(part.strip())
+
+    seen_t = set()
+    uniq_tags = []
+    for t in tags:
+        tl = t.lower()
+        if tl not in seen_t:
+            seen_t.add(tl)
+            uniq_tags.append(t)
+
+    if trashed:
+        skipped_trashed += 1
+        continue
+
+    tag_set_lower = {t.lower() for t in uniq_tags}
+    if inc_tags and not (tag_set_lower & inc_tags):
+        skipped_filter += 1
+        continue
+    if exc_tags and (tag_set_lower & exc_tags):
+        skipped_filter += 1
+        continue
+
+    alias = derive_alias(issuer, account, note, uniq_tags, used_aliases)
+    vault[alias] = {
+        "issuer": issuer,
+        "account": account,
+        "secret": secret,
+        "digits": digits,
+        "period": period,
+        "algorithm": algo,
+        "tags": uniq_tags,
+        "note": note,
+    }
+
+sys.stderr.write(
+    f"touch-otp: parsed {len(vault)} entries "
+    f"(skipped: {skipped_filter} filtered, {skipped_trashed} trashed, {skipped_invalid} non-TOTP/invalid)\n"
+)
+print(json.dumps(vault, ensure_ascii=False))
+')"
+  unset raw_lines
+
+  local count
+  count="$(printf '%s\n' "$imported_vault" | jq 'length')"
+
+  if [[ "$count" -eq 0 && "$allow_empty" -ne 1 ]]; then
+    unset imported_vault
+    die "0 entries matched import filters; refusing to overwrite vault (pass --allow-empty to force)"
+  fi
+
+  if [[ "$dry_run" -eq 1 ]]; then
+    info "dry-run: would import $count entries:"
+    printf '%s\n' "$imported_vault" | build_index_from_stdin
+    unset imported_vault
+    return 0
+  fi
+
+  local final_vault="$imported_vault"
+  if [[ "$merge_mode" -eq 1 && -f "$VAULT_FILE" ]]; then
+    info "touch ID required to merge with existing local vault..."
+    local existing_vault
+    existing_vault="$(decrypt_vault)"
+    final_vault="$({
+      printf '%s\n' "$existing_vault"
+      printf '%s\n' "$imported_vault"
+    } | jq -s '
+      def norm_sec: ((.secret // "") | ascii_upcase | gsub("[^A-Z2-7]"; ""));
+      .[0] as $existing
+      | .[1] as $incoming
+      | ($existing | to_entries | map(select((.value | norm_sec) != "") | {key: (.value | norm_sec), value: .key}) | from_entries) as $sec_to_alias
+      | reduce ($incoming | to_entries[]) as $item (
+          $existing;
+          ($item.value | norm_sec) as $sec
+          | (if has($item.key) then $item.key
+             elif ($sec != "" and ($sec_to_alias | has($sec))) then $sec_to_alias[$sec]
+             else $item.key end) as $target
+          | if has($target) then
+              .[$target] as $cur
+              | .[$target] = (
+                  $item.value
+                  + {
+                      note: (if ($cur.note // "") != "" then $cur.note else ($item.value.note // "") end),
+                      domains: (if (($cur.domains // []) | length) > 0 then $cur.domains else ($item.value.domains // []) end),
+                      tags: (if (($item.value.tags // []) | length) > 0 then $item.value.tags else ($cur.tags // []) end)
+                    }
+                )
+            else
+              .[$target] = $item.value
+            end
+        )
+    ')"
+    unset existing_vault
+  fi
+  unset imported_vault
+
+  printf '%s\n' "$final_vault" | write_vault_and_index_from_stdin
+  local final_count
+  final_count="$(printf '%s\n' "$final_vault" | jq 'length')"
+  unset final_vault
+
+  if [[ "$delete_source" -eq 1 && "$src_file" != "-" ]]; then
+    rm -f "$src_file"
+    info "removed plaintext source file: $src_file"
+  fi
+
+  info "imported $count entries (vault total: $final_count entries)"
+}
+
+main() {
+  local subcmd="${1:-}"
+  if [[ -z "$subcmd" || "$subcmd" == "-h" || "$subcmd" == "--help" ]]; then
+    usage
+    exit 0
+  fi
+  if [[ "$subcmd" == "-V" || "$subcmd" == "--version" ]]; then
+    printf 'touch-otp %s\n' "$VERSION"
+    exit 0
+  fi
+  shift
+
+  case "$subcmd" in
+    status)   cmd_status "$@" ;;
+    init)     cmd_init "$@" ;;
+    policy)   cmd_policy "$@" ;;
+    list)     cmd_list "$@" ;;
+    suggest)  cmd_suggest "$@" ;;
+    pick)     cmd_pick "$@" ;;
+    gui-pick) cmd_gui_pick "$@" ;;
+    hotkey)   cmd_hotkey "$@" ;;
+    get)      cmd_get "$@" ;;
+    meta)     cmd_meta "$@" ;;
+    add)      cmd_add "$@" ;;
+    remove)   cmd_remove "$@" ;;
+    reindex)  cmd_reindex "$@" ;;
+    import)   cmd_import "$@" ;;
+    sync)     cmd_sync "$@" ;;
+    *)        die "unknown command: $subcmd (run 'touch-otp --help')" ;;
+  esac
+}
+
+main "$@"

@@ -1,0 +1,1067 @@
+import AppKit
+import Carbon
+import Darwin
+import Foundation
+
+// touch-otp-hotkey: Native macOS global hotkey daemon & Spotlight/Raycast-style floating search palette.
+// - Uses Carbon RegisterEventHotKey (zero Accessibility / Input Monitoring permissions).
+// - Reads only the secret-free ~/.config/touch-otp/index.json to display & search accounts instantly.
+// - On selection, delegates Touch ID decryption + clipboard copy to `touch-otp get <alias> --wait --copy --meta`.
+
+// MARK: - Hotkey Parsing
+
+struct HotkeySpec {
+    let raw: String
+    let keyCode: UInt32
+    let modifiers: UInt32
+}
+
+let keyMap: [String: UInt32] = [
+    "a": UInt32(kVK_ANSI_A), "b": UInt32(kVK_ANSI_B), "c": UInt32(kVK_ANSI_C),
+    "d": UInt32(kVK_ANSI_D), "e": UInt32(kVK_ANSI_E), "f": UInt32(kVK_ANSI_F),
+    "g": UInt32(kVK_ANSI_G), "h": UInt32(kVK_ANSI_H), "i": UInt32(kVK_ANSI_I),
+    "j": UInt32(kVK_ANSI_J), "k": UInt32(kVK_ANSI_K), "l": UInt32(kVK_ANSI_L),
+    "m": UInt32(kVK_ANSI_M), "n": UInt32(kVK_ANSI_N), "o": UInt32(kVK_ANSI_O),
+    "p": UInt32(kVK_ANSI_P), "q": UInt32(kVK_ANSI_Q), "r": UInt32(kVK_ANSI_R),
+    "s": UInt32(kVK_ANSI_S), "t": UInt32(kVK_ANSI_T), "u": UInt32(kVK_ANSI_U),
+    "v": UInt32(kVK_ANSI_V), "w": UInt32(kVK_ANSI_W), "x": UInt32(kVK_ANSI_X),
+    "y": UInt32(kVK_ANSI_Y), "z": UInt32(kVK_ANSI_Z),
+    "0": UInt32(kVK_ANSI_0), "1": UInt32(kVK_ANSI_1), "2": UInt32(kVK_ANSI_2),
+    "3": UInt32(kVK_ANSI_3), "4": UInt32(kVK_ANSI_4), "5": UInt32(kVK_ANSI_5),
+    "6": UInt32(kVK_ANSI_6), "7": UInt32(kVK_ANSI_7), "8": UInt32(kVK_ANSI_8),
+    "9": UInt32(kVK_ANSI_9),
+    "f1": UInt32(kVK_F1), "f2": UInt32(kVK_F2), "f3": UInt32(kVK_F3),
+    "f4": UInt32(kVK_F4), "f5": UInt32(kVK_F5), "f6": UInt32(kVK_F6),
+    "f7": UInt32(kVK_F7), "f8": UInt32(kVK_F8), "f9": UInt32(kVK_F9),
+    "f10": UInt32(kVK_F10), "f11": UInt32(kVK_F11), "f12": UInt32(kVK_F12),
+    "space": UInt32(kVK_Space), "return": UInt32(kVK_Return),
+    "tab": UInt32(kVK_Tab), "escape": UInt32(kVK_Escape),
+    "-": UInt32(kVK_ANSI_Minus), "=": UInt32(kVK_ANSI_Equal),
+    "[": UInt32(kVK_ANSI_LeftBracket), "]": UInt32(kVK_ANSI_RightBracket),
+    "\\": UInt32(kVK_ANSI_Backslash), ";": UInt32(kVK_ANSI_Semicolon),
+    "'": UInt32(kVK_ANSI_Quote), ",": UInt32(kVK_ANSI_Comma),
+    ".": UInt32(kVK_ANSI_Period), "/": UInt32(kVK_ANSI_Slash),
+    "`": UInt32(kVK_ANSI_Grave)
+]
+
+func parseHotkey(_ raw: String) -> HotkeySpec? {
+    let parts = raw.lowercased()
+        .split(separator: "+")
+        .map { $0.trimmingCharacters(in: .whitespaces) }
+        .filter { !$0.isEmpty }
+    guard parts.count >= 2 else { return nil }
+
+    var mods: UInt32 = 0
+    var keyCode: UInt32? = nil
+
+    for part in parts {
+        switch part {
+        case "cmd", "command", "super":
+            mods |= UInt32(cmdKey)
+        case "shift":
+            mods |= UInt32(shiftKey)
+        case "opt", "option", "alt":
+            mods |= UInt32(optionKey)
+        case "ctrl", "control":
+            mods |= UInt32(controlKey)
+        default:
+            guard keyCode == nil, let code = keyMap[part] else { return nil }
+            keyCode = code
+        }
+    }
+
+    guard mods != 0, let code = keyCode else { return nil }
+    return HotkeySpec(raw: raw, keyCode: code, modifiers: mods)
+}
+
+// MARK: - Index Data & Context Matching
+
+struct OTPEntry {
+    let alias: String
+    let issuer: String
+    let account: String
+    let note: String
+    let tags: [String]
+    let domains: [String]
+    var score: Int = 0
+    var isRecommended: Bool = false
+
+    var searchBlob: String {
+        ([alias, issuer, account, note] + tags + domains).joined(separator: " ").lowercased()
+    }
+
+    var primaryTag: String {
+        tags.first ?? ""
+    }
+
+    var subtitle: String {
+        var parts: [String] = []
+        if !issuer.isEmpty { parts.append(issuer) }
+        if !account.isEmpty { parts.append(account) }
+        if !note.isEmpty { parts.append(note) }
+        return parts.joined(separator: " · ")
+    }
+}
+
+func configDir() -> String {
+    if let override = ProcessInfo.processInfo.environment["TOUCH_OTP_DIR"], !override.isEmpty {
+        return override
+    }
+    return (NSHomeDirectory() as NSString).appendingPathComponent(".config/touch-otp")
+}
+
+func loadIndexEntries() -> [OTPEntry] {
+    let path = (configDir() as NSString).appendingPathComponent("index.json")
+    guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+          let raw = try? JSONSerialization.jsonObject(with: data) as? [String: [String: Any]] else {
+        return []
+    }
+    var entries: [OTPEntry] = []
+    for (alias, meta) in raw {
+        let issuer = (meta["issuer"] as? String) ?? ""
+        let account = (meta["account"] as? String) ?? ""
+        let note = (meta["note"] as? String) ?? ""
+        let tags = (meta["tags"] as? [String]) ?? []
+        let domains = (meta["domains"] as? [String]) ?? []
+        entries.append(OTPEntry(alias: alias, issuer: issuer, account: account, note: note, tags: tags, domains: domains))
+    }
+    return entries.sorted { $0.alias.lowercased() < $1.alias.lowercased() }
+}
+
+func detectFrontBrowserURL(frontApp: NSRunningApplication?) -> String {
+    guard let app = frontApp else { return "" }
+    let bid = app.bundleIdentifier ?? ""
+    let chromiumMap: [String: String] = [
+        "com.google.Chrome": "Google Chrome",
+        "com.brave.Browser": "Brave Browser",
+        "company.thebrowser.Browser": "Arc",
+        "com.microsoft.edgemac": "Microsoft Edge",
+        "org.chromium.Chromium": "Chromium",
+    ]
+    var script: String? = nil
+    if bid == "com.apple.Safari" {
+        script = "tell application \"Safari\" to if (count of windows) > 0 then return URL of current tab of front window"
+    } else if let appName = chromiumMap[bid] {
+        script = "tell application \"\(appName)\" to if (count of windows) > 0 then return URL of active tab of front window"
+    }
+    guard let appleScript = script else { return "" }
+
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+    proc.arguments = ["-e", appleScript]
+    let pipe = Pipe()
+    proc.standardOutput = pipe
+    proc.standardError = Pipe()
+    do {
+        try proc.run()
+        let deadline = Date().addingTimeInterval(0.25)
+        while proc.isRunning && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        if proc.isRunning {
+            proc.terminate()
+            return ""
+        }
+        let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        return out.trimmingCharacters(in: .whitespacesAndNewlines)
+    } catch {
+        return ""
+    }
+}
+
+func rankEntries(_ entries: [OTPEntry], context: String) -> ([OTPEntry], String) {
+    let ctx = context.lowercased()
+    var host = ""
+    if let url = URL(string: context), let h = url.host?.lowercased() {
+        host = h
+    }
+    let stopwords: Set<String> = ["http", "https", "www", "com", "cn", "net", "org", "io", "app", "login", "signin", "auth", "sso", "console", "account", "portal"]
+    let ctxTokens = Set(
+        ctx.components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { $0.count >= 2 && !stopwords.contains($0) }
+    )
+
+    var ranked = entries
+    for i in 0..<ranked.count {
+        var score = 0
+        let e = ranked[i]
+        if !host.isEmpty {
+            for d in e.domains {
+                let dl = d.lowercased()
+                if host == dl || host.hasSuffix("." + dl) {
+                    score += 120
+                    break
+                }
+            }
+        }
+        if !ctx.isEmpty {
+            let issuerL = e.issuer.lowercased()
+            if issuerL.count >= 3 && ctx.contains(issuerL) {
+                score += 45
+            }
+            let aliasTokens = e.alias.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).filter { $0.count >= 2 }
+            for t in aliasTokens where ctxTokens.contains(t) {
+                score += 15
+            }
+            let noteL = e.note.lowercased()
+            for t in ctxTokens where t.count >= 3 && noteL.contains(t) {
+                score += 10
+            }
+        }
+        ranked[i].score = score
+        ranked[i].isRecommended = false
+    }
+
+    ranked.sort {
+        if $0.score != $1.score { return $0.score > $1.score }
+        return $0.alias.lowercased() < $1.alias.lowercased()
+    }
+
+    if let top = ranked.first, top.score >= 40 {
+        let secondScore = ranked.count > 1 ? ranked[1].score : 0
+        if top.score > secondScore {
+            ranked[0].isRecommended = true
+        }
+    }
+    return (ranked, host)
+}
+
+func filterEntries(_ entries: [OTPEntry], query: String) -> [OTPEntry] {
+    let tokens = query.lowercased()
+        .split(whereSeparator: { $0.isWhitespace })
+        .map(String.init)
+    if tokens.isEmpty { return entries }
+
+    var matched: [(OTPEntry, Int)] = []
+    for e in entries {
+        let blob = e.searchBlob
+        let aliasL = e.alias.lowercased()
+        let issuerL = e.issuer.lowercased()
+        var ok = true
+        var qScore = e.score
+        for tok in tokens {
+            if !blob.contains(tok) {
+                ok = false
+                break
+            }
+            if aliasL == tok { qScore += 200 }
+            else if aliasL.hasPrefix(tok) { qScore += 90 }
+            else if aliasL.contains(tok) { qScore += 50 }
+            else if issuerL.contains(tok) { qScore += 35 }
+            else { qScore += 15 }
+        }
+        if ok {
+            matched.append((e, qScore))
+        }
+    }
+    matched.sort {
+        if $0.1 != $1.1 { return $0.1 > $1.1 }
+        return $0.0.alias.lowercased() < $1.0.alias.lowercased()
+    }
+    return matched.map { $0.0 }
+}
+
+// MARK: - Running touch-otp get via PTY (human interactive session)
+
+func runGetAndCopy(cliPath: String, alias: String, onFinish: (() -> Void)? = nil) {
+    DispatchQueue.global(qos: .userInitiated).async {
+        defer {
+            if let onFinish = onFinish {
+                DispatchQueue.main.async { onFinish() }
+            }
+        }
+        var masterFD: Int32 = -1
+        var slaveFD: Int32 = -1
+        guard openpty(&masterFD, &slaveFD, nil, nil, nil) == 0 else {
+            fputs("touch-otp-hotkey: openpty failed\n", stderr)
+            return
+        }
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: cliPath)
+        proc.arguments = ["get", alias, "--wait", "--copy", "--meta"]
+        var env = ProcessInfo.processInfo.environment
+        let home = env["HOME"] ?? NSHomeDirectory()
+        let basePath = env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
+        env["PATH"] = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:\(basePath)"
+        env.removeValue(forKey: "TOUCH_OTP_AGENT_MODE")
+        proc.environment = env
+
+        let stdinHandle = FileHandle(fileDescriptor: slaveFD, closeOnDealloc: true)
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        proc.standardInput = stdinHandle
+        proc.standardOutput = stdoutPipe
+        proc.standardError = stderrPipe
+
+        defer {
+            if masterFD >= 0 { close(masterFD) }
+        }
+
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+        } catch {
+            fputs("touch-otp-hotkey: failed to run \(cliPath): \(error)\n", stderr)
+            return
+        }
+
+        let outData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+        let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+
+        if proc.terminationStatus == 0 {
+            var remaining = 30
+            if let obj = try? JSONSerialization.jsonObject(with: outData) as? [String: Any],
+               let rem = obj["remaining"] as? Int {
+                remaining = rem
+            }
+            sendNotification(
+                title: "touch-otp · \(alias)",
+                body: "验证码已复制到剪贴板（有效期 \(remaining)s），直接 Cmd+V 粘贴"
+            )
+        } else {
+            let errText = (String(data: errData, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !errText.isEmpty && !errText.lowercased().contains("cancel") {
+                sendNotification(title: "touch-otp · 取消或失败", body: errText.components(separatedBy: "\n").last ?? "Touch ID 未通过")
+            }
+        }
+    }
+}
+
+func sendNotification(title: String, body: String) {
+    func esc(_ s: String) -> String {
+        s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+    }
+    let script = "display notification \"\(esc(body))\" with title \"\(esc(title))\""
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+    proc.arguments = ["-e", script]
+    proc.standardOutput = Pipe()
+    proc.standardError = Pipe()
+    try? proc.run()
+}
+
+// MARK: - Styled Components
+
+final class FloatingPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+}
+
+final class TagBadgeView: NSView {
+    private let label = NSTextField(labelWithString: "")
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 5
+        layer?.borderWidth = 0.75
+
+        label.font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
+        label.alignment = .center
+        label.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(label)
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 7),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -7),
+            label.topAnchor.constraint(equalTo: topAnchor, constant: 2),
+            label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2),
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func configure(tag: String) {
+        if tag.isEmpty {
+            isHidden = true
+            return
+        }
+        isHidden = false
+        label.stringValue = tag
+
+        let color = badgeColor(for: tag)
+        label.textColor = color
+        layer?.backgroundColor = color.withAlphaComponent(0.14).cgColor
+        layer?.borderColor = color.withAlphaComponent(0.32).cgColor
+    }
+
+    private func badgeColor(for tag: String) -> NSColor {
+        let lower = tag.lowercased()
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        if lower == "personal" {
+            return isDark ? NSColor(calibratedRed: 0.30, green: 0.85, blue: 0.48, alpha: 1.0) : .systemGreen
+        }
+        if lower.hasSuffix("-org") || lower.contains("root") || lower.contains("admin") {
+            return isDark ? NSColor(calibratedRed: 1.0, green: 0.68, blue: 0.25, alpha: 1.0) : .systemOrange
+        }
+        let darkPalette: [NSColor] = [
+            NSColor(calibratedRed: 0.42, green: 0.76, blue: 1.0, alpha: 1.0),
+            NSColor(calibratedRed: 0.35, green: 0.84, blue: 0.88, alpha: 1.0),
+            NSColor(calibratedRed: 0.62, green: 0.65, blue: 1.0, alpha: 1.0),
+            NSColor(calibratedRed: 0.78, green: 0.56, blue: 1.0, alpha: 1.0),
+        ]
+        let lightPalette: [NSColor] = [.systemBlue, .systemTeal, .systemIndigo, .systemPurple]
+        let palette = isDark ? darkPalette : lightPalette
+        let hash = lower.unicodeScalars.reduce(0) { ($0 &* 31) &+ Int($1.value) }
+        return palette[abs(hash) % palette.count]
+    }
+}
+
+final class OTPRowView: NSTableCellView {
+    private let card = NSView()
+    private let starIcon = NSImageView()
+    private let aliasLabel = NSTextField(labelWithString: "")
+    private let subtitleLabel = NSTextField(labelWithString: "")
+    private let tagBadge = TagBadgeView()
+    private let enterHint = NSTextField(labelWithString: "⏎ Touch ID")
+    private var aliasLeadingToCard: NSLayoutConstraint!
+    private var aliasLeadingToStar: NSLayoutConstraint!
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+
+        card.wantsLayer = true
+        card.layer?.cornerRadius = 10
+        card.layer?.borderWidth = 1
+        card.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(card)
+
+        starIcon.translatesAutoresizingMaskIntoConstraints = false
+        if let img = NSImage(systemSymbolName: "star.fill", accessibilityDescription: "Recommended") {
+            let cfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+            starIcon.image = img.withSymbolConfiguration(cfg)
+            starIcon.contentTintColor = .systemYellow
+        }
+        card.addSubview(starIcon)
+
+        aliasLabel.font = NSFont.systemFont(ofSize: 14, weight: .semibold)
+        aliasLabel.textColor = .labelColor
+        aliasLabel.lineBreakMode = .byTruncatingTail
+        aliasLabel.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(aliasLabel)
+
+        subtitleLabel.font = NSFont.systemFont(ofSize: 11.5, weight: .regular)
+        subtitleLabel.textColor = .secondaryLabelColor
+        subtitleLabel.lineBreakMode = .byTruncatingMiddle
+        subtitleLabel.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(subtitleLabel)
+
+        tagBadge.translatesAutoresizingMaskIntoConstraints = false
+        tagBadge.setContentHuggingPriority(.required, for: .horizontal)
+        tagBadge.setContentCompressionResistancePriority(.required, for: .horizontal)
+        card.addSubview(tagBadge)
+
+        enterHint.font = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .medium)
+        enterHint.textColor = .secondaryLabelColor
+        enterHint.translatesAutoresizingMaskIntoConstraints = false
+        enterHint.setContentHuggingPriority(.required, for: .horizontal)
+        enterHint.setContentCompressionResistancePriority(.required, for: .horizontal)
+        card.addSubview(enterHint)
+
+        aliasLeadingToCard = aliasLabel.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 12)
+        aliasLeadingToStar = aliasLabel.leadingAnchor.constraint(equalTo: starIcon.trailingAnchor, constant: 6)
+
+        NSLayoutConstraint.activate([
+            card.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            card.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+            card.topAnchor.constraint(equalTo: topAnchor, constant: 3),
+            card.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -3),
+
+            starIcon.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 12),
+            starIcon.centerYAnchor.constraint(equalTo: aliasLabel.centerYAnchor),
+            starIcon.widthAnchor.constraint(equalToConstant: 13),
+            starIcon.heightAnchor.constraint(equalToConstant: 13),
+
+            aliasLabel.topAnchor.constraint(equalTo: card.topAnchor, constant: 8),
+
+            tagBadge.leadingAnchor.constraint(equalTo: aliasLabel.trailingAnchor, constant: 8),
+            tagBadge.centerYAnchor.constraint(equalTo: aliasLabel.centerYAnchor),
+            tagBadge.trailingAnchor.constraint(lessThanOrEqualTo: enterHint.leadingAnchor, constant: -8),
+
+            enterHint.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -12),
+            enterHint.centerYAnchor.constraint(equalTo: card.centerYAnchor),
+
+            subtitleLabel.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 12),
+            subtitleLabel.trailingAnchor.constraint(lessThanOrEqualTo: enterHint.leadingAnchor, constant: -10),
+            subtitleLabel.topAnchor.constraint(equalTo: aliasLabel.bottomAnchor, constant: 3),
+            subtitleLabel.bottomAnchor.constraint(lessThanOrEqualTo: card.bottomAnchor, constant: -7),
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func configure(entry: OTPEntry, isSelected: Bool) {
+        aliasLabel.stringValue = entry.alias
+        subtitleLabel.stringValue = entry.subtitle
+        tagBadge.configure(tag: entry.primaryTag)
+
+        starIcon.isHidden = !entry.isRecommended
+        aliasLeadingToCard.isActive = !entry.isRecommended
+        aliasLeadingToStar.isActive = entry.isRecommended
+
+        enterHint.isHidden = !isSelected
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        if isSelected {
+            if isDark {
+                card.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.11).cgColor
+                card.layer?.borderColor = NSColor.white.withAlphaComponent(0.20).cgColor
+            } else {
+                card.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.14).cgColor
+                card.layer?.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.35).cgColor
+            }
+        } else {
+            card.layer?.backgroundColor = NSColor.clear.cgColor
+            card.layer?.borderColor = NSColor.clear.cgColor
+        }
+    }
+}
+
+// MARK: - Search Palette Controller
+
+final class PaletteController: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate, NSWindowDelegate {
+    private let cliPath: String
+    private let pickOnceMode: Bool
+
+    private var panel: FloatingPanel!
+    private var searchField: NSTextField!
+    private var countBadge: NSTextField!
+    private var tableView: NSTableView!
+    private var scrollView: NSScrollView!
+    private var footerLeft: NSTextField!
+    private var emptyLabel: NSTextField!
+
+    private var allEntries: [OTPEntry] = []
+    private var filteredEntries: [OTPEntry] = []
+    private var selectedIndex: Int = 0
+    private var previousApp: NSRunningApplication?
+    private var isVisible = false
+
+    init(cliPath: String, pickOnceMode: Bool) {
+        self.cliPath = cliPath
+        self.pickOnceMode = pickOnceMode
+        super.init()
+        buildUI()
+    }
+
+    private func buildUI() {
+        let width: CGFloat = 660
+        let height: CGFloat = 456
+
+        panel = FloatingPanel(
+            contentRect: NSRect(x: 0, y: 0, width: width, height: height),
+            styleMask: [.borderless, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.level = .floating
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        panel.isMovableByWindowBackground = true
+        panel.delegate = self
+
+        let visual = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        visual.material = .popover
+        visual.blendingMode = .behindWindow
+        visual.state = .active
+        visual.wantsLayer = true
+        visual.layer?.cornerRadius = 16
+        visual.layer?.masksToBounds = true
+        visual.layer?.borderWidth = 1
+        visual.layer?.borderColor = NSColor.labelColor.withAlphaComponent(0.16).cgColor
+        panel.contentView = visual
+
+        // Header bar
+        let header = NSView()
+        header.translatesAutoresizingMaskIntoConstraints = false
+        visual.addSubview(header)
+
+        let searchIcon = NSImageView()
+        searchIcon.translatesAutoresizingMaskIntoConstraints = false
+        if let img = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: "Search") {
+            let cfg = NSImage.SymbolConfiguration(pointSize: 17, weight: .medium)
+            searchIcon.image = img.withSymbolConfiguration(cfg)
+            searchIcon.contentTintColor = .secondaryLabelColor
+        }
+        header.addSubview(searchIcon)
+
+        searchField = NSTextField()
+        searchField.isBordered = false
+        searchField.isBezeled = false
+        searchField.drawsBackground = false
+        searchField.focusRingType = .none
+        searchField.font = NSFont.systemFont(ofSize: 17.5, weight: .regular)
+        searchField.textColor = .labelColor
+        searchField.placeholderAttributedString = NSAttributedString(
+            string: "搜索动态口令（别名 / 域名 / 账号 / 标签 / 备注）...",
+            attributes: [
+                .foregroundColor: NSColor.secondaryLabelColor,
+                .font: NSFont.systemFont(ofSize: 17, weight: .regular)
+            ]
+        )
+        searchField.delegate = self
+        searchField.translatesAutoresizingMaskIntoConstraints = false
+        header.addSubview(searchField)
+
+        countBadge = NSTextField(labelWithString: "")
+        countBadge.font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+        countBadge.textColor = .tertiaryLabelColor
+        countBadge.translatesAutoresizingMaskIntoConstraints = false
+        countBadge.setContentHuggingPriority(.required, for: .horizontal)
+        header.addSubview(countBadge)
+
+        let topDivider = NSView()
+        topDivider.wantsLayer = true
+        topDivider.layer?.backgroundColor = NSColor.separatorColor.cgColor
+        topDivider.translatesAutoresizingMaskIntoConstraints = false
+        visual.addSubview(topDivider)
+
+        // Table (.plain style removes macOS inset asymmetry so left/right card margins match)
+        tableView = NSTableView()
+        if #available(macOS 11.0, *) {
+            tableView.style = .plain
+        }
+        tableView.headerView = nil
+        tableView.backgroundColor = .clear
+        tableView.intercellSpacing = NSSize(width: 0, height: 0)
+        tableView.rowHeight = 56
+        tableView.selectionHighlightStyle = .none
+        tableView.focusRingType = .none
+        tableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
+        let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("otp"))
+        col.width = width
+        col.minWidth = width
+        col.resizingMask = .autoresizingMask
+        tableView.addTableColumn(col)
+        tableView.dataSource = self
+        tableView.delegate = self
+        tableView.target = self
+        tableView.action = #selector(rowSingleClicked)
+        tableView.doubleAction = #selector(rowDoubleClicked)
+
+        scrollView = NSScrollView()
+        scrollView.documentView = tableView
+        scrollView.hasVerticalScroller = true
+        scrollView.scrollerStyle = .overlay
+        scrollView.autohidesScrollers = true
+        scrollView.drawsBackground = false
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+        visual.addSubview(scrollView)
+
+        emptyLabel = NSTextField(labelWithString: "没有匹配的动态口令")
+        emptyLabel.font = NSFont.systemFont(ofSize: 14, weight: .medium)
+        emptyLabel.textColor = .tertiaryLabelColor
+        emptyLabel.alignment = .center
+        emptyLabel.isHidden = true
+        emptyLabel.translatesAutoresizingMaskIntoConstraints = false
+        visual.addSubview(emptyLabel)
+
+        let bottomDivider = NSView()
+        bottomDivider.wantsLayer = true
+        bottomDivider.layer?.backgroundColor = NSColor.separatorColor.cgColor
+        bottomDivider.translatesAutoresizingMaskIntoConstraints = false
+        visual.addSubview(bottomDivider)
+
+        // Footer bar
+        let footer = NSView()
+        footer.translatesAutoresizingMaskIntoConstraints = false
+        visual.addSubview(footer)
+
+        let touchIcon = NSImageView()
+        touchIcon.translatesAutoresizingMaskIntoConstraints = false
+        if let img = NSImage(systemSymbolName: "touchid", accessibilityDescription: "Touch ID") {
+            let cfg = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
+            touchIcon.image = img.withSymbolConfiguration(cfg)
+            touchIcon.contentTintColor = .controlAccentColor
+        }
+        footer.addSubview(touchIcon)
+
+        footerLeft = NSTextField(labelWithString: "Touch ID 硬件保护")
+        footerLeft.font = NSFont.systemFont(ofSize: 11.5, weight: .regular)
+        footerLeft.textColor = .secondaryLabelColor
+        footerLeft.lineBreakMode = .byTruncatingTail
+        footerLeft.translatesAutoresizingMaskIntoConstraints = false
+        footer.addSubview(footerLeft)
+
+        let footerRight = NSTextField(labelWithString: "↑↓ 选择  ·  ⏎ Touch ID 取码  ·  Esc 关闭")
+        footerRight.font = NSFont.systemFont(ofSize: 11, weight: .regular)
+        footerRight.textColor = .tertiaryLabelColor
+        footerRight.translatesAutoresizingMaskIntoConstraints = false
+        footerRight.setContentHuggingPriority(.required, for: .horizontal)
+        footer.addSubview(footerRight)
+
+        NSLayoutConstraint.activate([
+            header.topAnchor.constraint(equalTo: visual.topAnchor),
+            header.leadingAnchor.constraint(equalTo: visual.leadingAnchor),
+            header.trailingAnchor.constraint(equalTo: visual.trailingAnchor),
+            header.heightAnchor.constraint(equalToConstant: 56),
+
+            searchIcon.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 18),
+            searchIcon.centerYAnchor.constraint(equalTo: header.centerYAnchor),
+            searchIcon.widthAnchor.constraint(equalToConstant: 20),
+            searchIcon.heightAnchor.constraint(equalToConstant: 20),
+
+            searchField.leadingAnchor.constraint(equalTo: searchIcon.trailingAnchor, constant: 12),
+            searchField.trailingAnchor.constraint(equalTo: countBadge.leadingAnchor, constant: -10),
+            searchField.centerYAnchor.constraint(equalTo: header.centerYAnchor),
+
+            countBadge.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -18),
+            countBadge.centerYAnchor.constraint(equalTo: header.centerYAnchor),
+
+            topDivider.topAnchor.constraint(equalTo: header.bottomAnchor),
+            topDivider.leadingAnchor.constraint(equalTo: visual.leadingAnchor),
+            topDivider.trailingAnchor.constraint(equalTo: visual.trailingAnchor),
+            topDivider.heightAnchor.constraint(equalToConstant: 1),
+
+            scrollView.topAnchor.constraint(equalTo: topDivider.bottomAnchor, constant: 6),
+            scrollView.leadingAnchor.constraint(equalTo: visual.leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: visual.trailingAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: bottomDivider.topAnchor, constant: -6),
+
+            emptyLabel.centerXAnchor.constraint(equalTo: scrollView.centerXAnchor),
+            emptyLabel.centerYAnchor.constraint(equalTo: scrollView.centerYAnchor),
+
+            bottomDivider.leadingAnchor.constraint(equalTo: visual.leadingAnchor),
+            bottomDivider.trailingAnchor.constraint(equalTo: visual.trailingAnchor),
+            bottomDivider.bottomAnchor.constraint(equalTo: footer.topAnchor),
+            bottomDivider.heightAnchor.constraint(equalToConstant: 1),
+
+            footer.leadingAnchor.constraint(equalTo: visual.leadingAnchor),
+            footer.trailingAnchor.constraint(equalTo: visual.trailingAnchor),
+            footer.bottomAnchor.constraint(equalTo: visual.bottomAnchor),
+            footer.heightAnchor.constraint(equalToConstant: 34),
+
+            touchIcon.leadingAnchor.constraint(equalTo: footer.leadingAnchor, constant: 16),
+            touchIcon.centerYAnchor.constraint(equalTo: footer.centerYAnchor),
+            touchIcon.widthAnchor.constraint(equalToConstant: 14),
+            touchIcon.heightAnchor.constraint(equalToConstant: 14),
+
+            footerLeft.leadingAnchor.constraint(equalTo: touchIcon.trailingAnchor, constant: 6),
+            footerLeft.trailingAnchor.constraint(lessThanOrEqualTo: footerRight.leadingAnchor, constant: -10),
+            footerLeft.centerYAnchor.constraint(equalTo: footer.centerYAnchor),
+
+            footerRight.trailingAnchor.constraint(equalTo: footer.trailingAnchor, constant: -16),
+            footerRight.centerYAnchor.constraint(equalTo: footer.centerYAnchor),
+        ])
+    }
+
+    func toggle() {
+        if isVisible {
+            dismiss(restorePreviousApp: true)
+        } else {
+            show()
+        }
+    }
+
+    func show() {
+        previousApp = NSWorkspace.shared.frontmostApplication
+        let browserURL = detectFrontBrowserURL(frontApp: previousApp)
+        let loaded = loadIndexEntries()
+        let (ranked, host) = rankEntries(loaded, context: browserURL)
+
+        allEntries = ranked
+        filteredEntries = ranked
+        selectedIndex = 0
+        searchField.stringValue = ""
+
+        if !host.isEmpty, let first = ranked.first, first.isRecommended {
+            footerLeft.stringValue = "已匹配当前页面：\(host)"
+        } else {
+            footerLeft.stringValue = "touch-otp · Touch ID 硬件保护"
+        }
+
+        // Dynamic height based on entry count (compact when few entries, scrollable when many)
+        let visibleRows = max(3, min(7, filteredEntries.count))
+        let panelHeight = CGFloat(56 + 1 + 8 + visibleRows * 56 + 1 + 34)
+        let mouseLoc = NSEvent.mouseLocation
+        let screen = NSScreen.screens.first(where: { NSMouseInRect(mouseLoc, $0.frame, false) }) ?? NSScreen.main
+        if let vf = screen?.visibleFrame {
+            let x = vf.midX - panel.frame.width / 2
+            let y = vf.minY + vf.height * 0.62 - panelHeight / 2
+            panel.setFrame(NSRect(x: x, y: max(vf.minY + 40, y), width: panel.frame.width, height: panelHeight), display: true)
+        }
+
+        refreshList()
+        isVisible = true
+        NSApp.activate(ignoringOtherApps: true)
+        panel.makeKeyAndOrderFront(nil)
+        panel.makeFirstResponder(searchField)
+    }
+
+    private func dismiss(restorePreviousApp: Bool) {
+        guard isVisible else { return }
+        isVisible = false
+        panel.orderOut(nil)
+        if restorePreviousApp, let prev = previousApp, prev.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            prev.activate(options: [])
+        }
+        if pickOnceMode {
+            NSApp.terminate(nil)
+        }
+    }
+
+    private func confirmSelection() {
+        guard selectedIndex >= 0 && selectedIndex < filteredEntries.count else { return }
+        let alias = filteredEntries[selectedIndex].alias
+        let prev = previousApp
+        isVisible = false
+        panel.orderOut(nil)
+        if let prev = prev, prev.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            prev.activate(options: [])
+        }
+        runGetAndCopy(cliPath: cliPath, alias: alias) { [weak self] in
+            if self?.pickOnceMode == true {
+                NSApp.terminate(nil)
+            }
+        }
+    }
+
+    private func refreshList() {
+        tableView.reloadData()
+        emptyLabel.isHidden = !filteredEntries.isEmpty
+        if allEntries.isEmpty {
+            countBadge.stringValue = "0"
+        } else if filteredEntries.count == allEntries.count {
+            countBadge.stringValue = "\(allEntries.count)"
+        } else {
+            countBadge.stringValue = "\(filteredEntries.count) / \(allEntries.count)"
+        }
+        if selectedIndex >= filteredEntries.count {
+            selectedIndex = max(0, filteredEntries.count - 1)
+        }
+        if !filteredEntries.isEmpty {
+            tableView.scrollRowToVisible(selectedIndex)
+        }
+    }
+
+    private func moveSelection(delta: Int) {
+        guard !filteredEntries.isEmpty else { return }
+        let next = (selectedIndex + delta + filteredEntries.count) % filteredEntries.count
+        let prev = selectedIndex
+        selectedIndex = next
+        tableView.reloadData(forRowIndexes: IndexSet([prev, next]), columnIndexes: IndexSet(integer: 0))
+        tableView.scrollRowToVisible(selectedIndex)
+    }
+
+    // MARK: NSTextFieldDelegate (live search & keyboard navigation)
+
+    func controlTextDidChange(_ obj: Notification) {
+        filteredEntries = filterEntries(allEntries, query: searchField.stringValue)
+        selectedIndex = 0
+        refreshList()
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        if commandSelector == #selector(NSResponder.moveDown(_:)) ||
+           commandSelector == #selector(NSResponder.insertTab(_:)) {
+            moveSelection(delta: 1)
+            return true
+        }
+        if commandSelector == #selector(NSResponder.moveUp(_:)) ||
+           commandSelector == #selector(NSResponder.insertBacktab(_:)) {
+            moveSelection(delta: -1)
+            return true
+        }
+        if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+            confirmSelection()
+            return true
+        }
+        if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+            dismiss(restorePreviousApp: true)
+            return true
+        }
+        return false
+    }
+
+    // MARK: NSWindowDelegate
+
+    func windowDidResignKey(_ notification: Notification) {
+        dismiss(restorePreviousApp: false)
+    }
+
+    // MARK: NSTableViewDataSource / Delegate
+
+    func numberOfRows(in tableView: NSTableView) -> Int {
+        filteredEntries.count
+    }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        let id = NSUserInterfaceItemIdentifier("OTPRowView")
+        let view = (tableView.makeView(withIdentifier: id, owner: self) as? OTPRowView) ?? OTPRowView()
+        view.identifier = id
+        view.configure(entry: filteredEntries[row], isSelected: row == selectedIndex)
+        return view
+    }
+
+    @objc private func rowSingleClicked() {
+        let row = tableView.clickedRow
+        guard row >= 0 && row < filteredEntries.count else { return }
+        let prev = selectedIndex
+        selectedIndex = row
+        tableView.reloadData(forRowIndexes: IndexSet([prev, row]), columnIndexes: IndexSet(integer: 0))
+        panel.makeFirstResponder(searchField)
+    }
+
+    @objc private func rowDoubleClicked() {
+        let row = tableView.clickedRow
+        guard row >= 0 && row < filteredEntries.count else { return }
+        selectedIndex = row
+        confirmSelection()
+    }
+}
+
+// MARK: - Main Entrypoint
+
+var globalPalette: PaletteController?
+
+func hotKeyHandler(
+    _ nextHandler: EventHandlerCallRef?,
+    _ event: EventRef?,
+    _ userData: UnsafeMutableRawPointer?
+) -> OSStatus {
+    DispatchQueue.main.async {
+        globalPalette?.toggle()
+    }
+    return noErr
+}
+
+var keyArg = "cmd+shift+f12"
+var execArg = (NSHomeDirectory() as NSString).appendingPathComponent(".local/bin/touch-otp")
+var checkOnly = false
+var pickOnce = false
+var selfTest = false
+
+var idx = 1
+let args = CommandLine.arguments
+while idx < args.count {
+    switch args[idx] {
+    case "--key":
+        idx += 1
+        if idx < args.count { keyArg = args[idx] }
+    case "--exec":
+        idx += 1
+        if idx < args.count { execArg = args[idx] }
+    case "--check":
+        checkOnly = true
+    case "--pick-once":
+        pickOnce = true
+    case "--self-test":
+        selfTest = true
+    case "-h", "--help":
+        print("Usage: touch-otp-hotkey [--key <combo>] [--exec <touch-otp-path>] [--check] [--pick-once] [--self-test]")
+        exit(0)
+    default:
+        fputs("touch-otp-hotkey: unknown argument: \(args[idx])\n", stderr)
+        exit(1)
+    }
+    idx += 1
+}
+
+if selfTest {
+    func expect(_ cond: Bool, _ msg: String) {
+        if !cond {
+            fputs("FAIL: \(msg)\n", stderr)
+            exit(1)
+        }
+    }
+
+    // 1. Hotkey parser tests
+    let s1 = parseHotkey("cmd+shift+f12")
+    expect(s1 != nil && s1!.keyCode == UInt32(kVK_F12) && s1!.modifiers == UInt32(cmdKey | shiftKey), "parse cmd+shift+f12")
+    let s2 = parseHotkey("ctrl+opt+o")
+    expect(s2 != nil && s2!.keyCode == UInt32(kVK_ANSI_O) && s2!.modifiers == UInt32(controlKey | optionKey), "parse ctrl+opt+o")
+    let s3 = parseHotkey("CMD + ALT + Space")
+    expect(s3 != nil && s3!.keyCode == UInt32(kVK_Space), "parse case-insensitive with spaces")
+    expect(parseHotkey("f12") == nil, "reject key without modifier")
+    expect(parseHotkey("cmd+shift") == nil, "reject modifiers without key")
+    expect(parseHotkey("cmd+a+b") == nil, "reject multiple non-modifier keys")
+    expect(parseHotkey("cmd+nonexistent") == nil, "reject unknown key")
+    expect(parseHotkey("") == nil, "reject empty string")
+
+    // 2. Context ranking tests
+    let sample = [
+        OTPEntry(alias: "work-github", issuer: "GitHub", account: "alice-work", note: "Engineering GitHub", tags: ["Work"], domains: ["github.com"]),
+        OTPEntry(alias: "work-org-aws", issuer: "AWS", account: "prod-root", note: "Production root", tags: ["Work-Org"], domains: ["signin.aws.amazon.com"]),
+        OTPEntry(alias: "personal-bitwarden", issuer: "Bitwarden", account: "alice@gmail.com", note: "个人密码库", tags: ["Personal"], domains: ["vault.bitwarden.com"]),
+    ]
+    let (r1, h1) = rankEntries(sample, context: "https://gist.github.com/login")
+    expect(h1 == "gist.github.com", "extract subdomain host")
+    expect(r1.first?.alias == "work-github" && r1.first?.isRecommended == true, "subdomain recommends work-github")
+
+    let (r2, _) = rankEntries(sample, context: "https://unknown.example.org/login")
+    expect(r2.allSatisfy { !$0.isRecommended }, "no recommendation on unrelated domain")
+
+    // 3. Exact multi-token search filtering tests
+    let fOrg = filterEntries(sample, query: "org")
+    expect(fOrg.count == 1 && fOrg[0].alias == "work-org-aws", "substring 'org' must not false-match personal-bitwarden/gmail")
+    let fMulti = filterEntries(sample, query: "work git")
+    expect(fMulti.count == 1 && fMulti[0].alias == "work-github", "multi-token 'work git' matches work-github")
+    let fCjk = filterEntries(sample, query: "密码库")
+    expect(fCjk.count == 1 && fCjk[0].alias == "personal-bitwarden", "CJK note search matches personal-bitwarden")
+    let fEmpty = filterEntries(sample, query: "   ")
+    expect(fEmpty.count == sample.count, "empty query returns all entries")
+
+    print("SWIFT_SELF_TEST_OK (15 assertions passed)")
+    exit(0)
+}
+
+if !pickOnce {
+    guard let spec = parseHotkey(keyArg) else {
+        fputs("touch-otp-hotkey: invalid hotkey '\(keyArg)' (example: cmd+shift+f12 or ctrl+opt+o)\n", stderr)
+        exit(1)
+    }
+    if checkOnly {
+        print("OK \(spec.raw) keyCode=\(spec.keyCode) modifiers=\(spec.modifiers)")
+        exit(0)
+    }
+
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    globalPalette = PaletteController(cliPath: execArg, pickOnceMode: false)
+
+    var eventType = EventTypeSpec(
+        eventClass: OSType(kEventClassKeyboard),
+        eventKind: UInt32(kEventHotKeyPressed)
+    )
+    var handlerRef: EventHandlerRef?
+    let installStatus = InstallEventHandler(
+        GetApplicationEventTarget(),
+        hotKeyHandler,
+        1,
+        &eventType,
+        nil,
+        &handlerRef
+    )
+    guard installStatus == noErr else {
+        fputs("touch-otp-hotkey: InstallEventHandler failed (\(installStatus))\n", stderr)
+        exit(1)
+    }
+
+    let hotKeyID = EventHotKeyID(signature: OSType(0x544F5450), id: 1) // 'TOTP'
+    var hotKeyRef: EventHotKeyRef?
+    let regStatus = RegisterEventHotKey(
+        spec.keyCode,
+        spec.modifiers,
+        hotKeyID,
+        GetApplicationEventTarget(),
+        0,
+        &hotKeyRef
+    )
+    guard regStatus == noErr else {
+        fputs("touch-otp-hotkey: RegisterEventHotKey failed (\(regStatus)) for '\(spec.raw)'\n", stderr)
+        exit(1)
+    }
+
+    fputs("touch-otp-hotkey: listening on \(spec.raw) (native search palette)\n", stderr)
+    app.run()
+} else {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    globalPalette = PaletteController(cliPath: execArg, pickOnceMode: true)
+    DispatchQueue.main.async {
+        globalPalette?.show()
+    }
+    app.run()
+}

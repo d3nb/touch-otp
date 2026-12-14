@@ -1,0 +1,309 @@
+#!/usr/bin/env bash
+# Comprehensive unit, security, and integration test suite for touch-otp.
+# Uses an isolated temporary TOUCH_OTP_DIR with an ephemeral age-keygen keypair
+# so it never touches ~/.config/touch-otp and runs headlessly without Touch ID.
+
+set -euo pipefail
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CLI="${REPO_DIR}/bin/touch-otp"
+
+for cmd in age age-keygen oathtool jq python3; do
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    printf 'FAIL: missing required dependency: %s\n' "$cmd" >&2
+    exit 1
+  fi
+done
+
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/touch-otp-test.XXXXXX")"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+export TOUCH_OTP_DIR="${TMP_DIR}/cfg"
+mkdir -p "$TOUCH_OTP_DIR"
+chmod 700 "$TOUCH_OTP_DIR"
+age-keygen -o "${TOUCH_OTP_DIR}/se.key" >/dev/null 2>&1
+chmod 600 "${TOUCH_OTP_DIR}/se.key"
+
+PASS=0
+FAIL=0
+
+section() {
+  printf '\n[%s]\n' "$1"
+}
+
+assert_eq() {
+  local desc="$1" expected="$2" actual="$3"
+  if [[ "$expected" == "$actual" ]]; then
+    printf '  [PASS] %s\n' "$desc"
+    PASS=$((PASS + 1))
+  else
+    printf '  [FAIL] %s (expected=%q actual=%q)\n' "$desc" "$expected" "$actual" >&2
+    FAIL=$((FAIL + 1))
+  fi
+}
+
+assert_contains() {
+  local desc="$1" needle="$2" haystack="$3"
+  if [[ "$haystack" == *"$needle"* ]]; then
+    printf '  [PASS] %s\n' "$desc"
+    PASS=$((PASS + 1))
+  else
+    printf '  [FAIL] %s (expected substring %q in %q)\n' "$desc" "$needle" "$haystack" >&2
+    FAIL=$((FAIL + 1))
+  fi
+}
+
+assert_not_contains() {
+  local desc="$1" needle="$2" haystack="$3"
+  if [[ "$haystack" != *"$needle"* ]]; then
+    printf '  [PASS] %s\n' "$desc"
+    PASS=$((PASS + 1))
+  else
+    printf '  [FAIL] %s (unexpected substring %q found)\n' "$desc" "$needle" >&2
+    FAIL=$((FAIL + 1))
+  fi
+}
+
+assert_fails() {
+  local desc="$1"
+  shift
+  if "$@" >/dev/null 2>&1; then
+    printf '  [FAIL] %s (expected non-zero exit, got 0)\n' "$desc" >&2
+    FAIL=$((FAIL + 1))
+  else
+    printf '  [PASS] %s\n' "$desc"
+    PASS=$((PASS + 1))
+  fi
+}
+
+run_in_pty() {
+  local extra_agent_mode="${TOUCH_OTP_TEST_PTY_AGENT_MODE:-}"
+  python3 - "$CLI" "$extra_agent_mode" "$@" <<'PY'
+import os, pty, subprocess, sys
+
+cli = sys.argv[1]
+agent_mode = sys.argv[2]
+args = sys.argv[3:]
+master, slave = pty.openpty()
+env = {k: v for k, v in os.environ.items() if k != "TOUCH_OTP_AGENT_MODE"}
+if agent_mode:
+    env["TOUCH_OTP_AGENT_MODE"] = agent_mode
+proc = subprocess.Popen(
+    [cli] + args,
+    stdin=slave,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    close_fds=True,
+    env=env,
+)
+os.close(slave)
+out, _err = proc.communicate()
+os.close(master)
+sys.stdout.buffer.write(out)
+sys.exit(proc.returncode)
+PY
+}
+
+printf 'Running touch-otp test suite (TOUCH_OTP_DIR=%s)\n' "$TOUCH_OTP_DIR"
+
+# ---------------------------------------------------------------------------
+section "1. CLI basics, version, help, status & permissions"
+# ---------------------------------------------------------------------------
+assert_eq "version output" "touch-otp 0.1.0" "$("$CLI" --version)"
+assert_contains "help lists hotkey command" "hotkey [action]" "$("$CLI" --help)"
+assert_fails "unknown command exits non-zero" "$CLI" nonexistent-subcmd
+assert_contains "status reports config dir" "$TOUCH_OTP_DIR" "$("$CLI" status)"
+
+# ---------------------------------------------------------------------------
+section "2. Import (dry-run, tag filters, trashed skipping, delete-source)"
+# ---------------------------------------------------------------------------
+EXPORT_FILE="${TMP_DIR}/ente-export.txt"
+cat > "$EXPORT_FILE" <<'EOF'
+otpauth://totp/GitHub:alice-work?secret=JBSWY3DPEHPK3PXP&issuer=GitHub&codeDisplay=%7B%22tags%22%3A%5B%22Work%22%5D%2C%22note%22%3A%22See+https%3A%2F%2Fdocs.example.com+for+GitHub%22%7D
+otpauth://totp/AWS:work-prod-root?secret=JBSWY3DPEHPK3PXQ&issuer=AWS&codeDisplay=%7B%22tags%22%3A%5B%22Work-Org%22%5D%2C%22note%22%3A%22Shared+production+root%22%7D
+otpauth://totp/Bitwarden:alice%40gmail.com?secret=JBSWY3DPEHPK3PXR&issuer=Bitwarden&codeDisplay=%7B%22tags%22%3A%5B%22Personal%22%5D%2C%22note%22%3A%22%E4%B8%AA%E4%BA%BA%E5%AF%86%E7%A0%81%E5%BA%93%22%7D
+otpauth://totp/Trashed:old?secret=JBSWY3DPEHPK3PXS&issuer=Trashed&codeDisplay=%7B%22trashed%22%3Atrue%2C%22tags%22%3A%5B%22Work%22%5D%7D
+EOF
+
+dry_out="$("$CLI" import "$EXPORT_FILE" --tag Work --dry-run 2>/dev/null)"
+assert_eq "import --tag Work --dry-run previews 1 entry" "1" "$(printf '%s' "$dry_out" | jq 'length')"
+assert_eq "dry-run does not create vault.json.age" "missing" "$([[ -e "${TOUCH_OTP_DIR}/vault.json.age" ]] && echo exists || echo missing)"
+assert_fails "import refuses empty filter result without --allow-empty" "$CLI" import "$EXPORT_FILE" --tag NonExistent
+
+"$CLI" import "$EXPORT_FILE" --delete-source >/dev/null 2>&1
+assert_eq "source plaintext deleted after --delete-source" "missing" "$([[ -e "$EXPORT_FILE" ]] && echo exists || echo missing)"
+assert_eq "3 active entries imported (trashed skipped)" "3" "$(jq 'length' "${TOUCH_OTP_DIR}/index.json")"
+
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  assert_eq "vault.json.age has 600 perms" "600" "$(stat -f '%Lp' "${TOUCH_OTP_DIR}/vault.json.age")"
+  assert_eq "index.json has 600 perms" "600" "$(stat -f '%Lp' "${TOUCH_OTP_DIR}/index.json")"
+fi
+
+# ---------------------------------------------------------------------------
+section "3. Zero-secret leak invariants"
+# ---------------------------------------------------------------------------
+index_raw="$(cat "${TOUCH_OTP_DIR}/index.json")"
+assert_not_contains "index.json never contains Base32 seed JBSWY3DPEHPK3PXP" "JBSWY3DPEHPK3PXP" "$index_raw"
+assert_not_contains "index.json never contains Base32 seed JBSWY3DPEHPK3PXR" "JBSWY3DPEHPK3PXR" "$index_raw"
+assert_eq "index.json has zero secret keys" "0" "$(jq '[.[] | select(has("secret"))] | length' "${TOUCH_OTP_DIR}/index.json")"
+
+# ---------------------------------------------------------------------------
+section "4. Default deny-all & non-TTY policy enforcement"
+# ---------------------------------------------------------------------------
+assert_eq "default policy hides all entries from --agent" "0" "$("$CLI" list --agent --json | jq 'length')"
+assert_eq "non-TTY list auto-enforces deny-all" "0" "$("$CLI" list --json < /dev/null | jq 'length')"
+assert_fails "default deny-all blocks get --agent" "$CLI" get --agent work-github-alice-work
+assert_fails "non-TTY refuses list --human bypass" bash -c '"$1" list --human < /dev/null' _ "$CLI"
+assert_fails "non-TTY refuses suggest --human bypass" bash -c '"$1" suggest --human --context github < /dev/null' _ "$CLI"
+assert_fails "non-TTY refuses get --human bypass" bash -c '"$1" get --human personal-bitwarden-alice < /dev/null' _ "$CLI"
+
+# ---------------------------------------------------------------------------
+section "5. Human PTY full-vault access & TOUCH_OTP_AGENT_MODE override"
+# ---------------------------------------------------------------------------
+pty_list="$(run_in_pty list --json | tr -d '\r')"
+assert_eq "human PTY sees all 3 entries" "3" "$(printf '%s' "$pty_list" | jq 'length')"
+pty_personal_code="$(run_in_pty get personal-bitwarden-alice | tr -d '\r\n')"
+assert_eq "human PTY generates valid 6-digit Personal code" "6" "${#pty_personal_code}"
+ref_personal_code="$(printf 'JBSWY3DPEHPK3PXR\n' | oathtool --totp --base32 -)"
+assert_eq "generated Personal code matches RFC 6238 oathtool" "$ref_personal_code" "$pty_personal_code"
+
+pty_forced_agent="$(TOUCH_OTP_TEST_PTY_AGENT_MODE=1 run_in_pty list --json | tr -d '\r')"
+assert_eq "TOUCH_OTP_AGENT_MODE=1 enforces deny-all even in PTY" "0" "$(printf '%s' "$pty_forced_agent" | jq 'length')"
+
+# ---------------------------------------------------------------------------
+section "6. Allowlist policy (case-insensitive & multi-tag) + get options"
+# ---------------------------------------------------------------------------
+"$CLI" policy set-agent-tags work >/dev/null 2>&1
+assert_eq "case-insensitive Work allowlist exposes 1 entry" "1" "$("$CLI" list --agent --json | jq 'length')"
+assert_eq "Work allowlist exposes work-github-alice-work" "work-github-alice-work" "$("$CLI" list --agent --json | jq -r 'keys[0]')"
+
+work_meta="$("$CLI" get --agent work-github-alice-work --meta)"
+assert_eq "get --meta returns 6-digit code" "6" "$(printf '%s' "$work_meta" | jq -r '.code | length')"
+assert_eq "get --meta has period 30" "30" "$(printf '%s' "$work_meta" | jq -r '.period')"
+assert_not_contains "get --meta never leaks secret" "JBSWY3DPEHPK3PXP" "$work_meta"
+assert_fails "Agent blocked from Work-Org root entry" "$CLI" get --agent work-org-aws-work-prod-root
+assert_fails "Agent blocked from Personal entry" "$CLI" get --agent personal-bitwarden-alice
+
+MOCK_BIN="${TMP_DIR}/mockbin"
+mkdir -p "$MOCK_BIN"
+cat > "${MOCK_BIN}/pbcopy" <<'MOCK'
+#!/usr/bin/env bash
+cat > "${TOUCH_OTP_TEST_CLIP:?}"
+MOCK
+chmod 755 "${MOCK_BIN}/pbcopy"
+
+quiet_out="$(TOUCH_OTP_TEST_CLIP="${TMP_DIR}/clip-get.txt" PATH="${MOCK_BIN}:${PATH}" "$CLI" get --agent work-github-alice-work --copy --quiet)"
+assert_eq "get --copy --quiet suppresses stdout" "" "$quiet_out"
+assert_eq "get --copy writes 6-digit code to pbcopy" "6" "$(tr -d '\r\n' < "${TMP_DIR}/clip-get.txt" | wc -c | tr -d ' ')"
+
+# ---------------------------------------------------------------------------
+section "7. Metadata updates, suggest disambiguation & stopword resistance"
+# ---------------------------------------------------------------------------
+"$CLI" meta work-github-alice-work --rename work-github --domains "github.com,gist.github.com" --note "Engineering GitHub (https://docs.example.com)" >/dev/null 2>&1
+assert_fails "meta --rename refuses overwriting existing alias" "$CLI" meta work-github --rename personal-bitwarden-alice
+
+suggest_hit="$("$CLI" suggest --agent --context "https://gist.github.com/login" --json)"
+assert_eq "suggest uniquely matches subdomain to work-github" "work-github" "$(printf '%s' "$suggest_hit" | jq -r '.recommended')"
+assert_eq "suggest sets ambiguous=false on unique hit" "false" "$(printf '%s' "$suggest_hit" | jq -r '.ambiguous')"
+
+suggest_stopword="$("$CLI" suggest --agent --context "https://login.unknown-portal.net" --json)"
+assert_eq "suggest ignores URL stopwords like https/login" "true" "$(printf '%s' "$suggest_stopword" | jq -r '.ambiguous')"
+assert_eq "suggest returns null recommended on stopword-only context" "null" "$(printf '%s' "$suggest_stopword" | jq -r '.recommended')"
+
+suggest_personal="$("$CLI" suggest --agent --context "https://vault.bitwarden.com" --json)"
+assert_eq "suggest does not leak Personal entry to Agent" "true" "$(printf '%s' "$suggest_personal" | jq -r '.ambiguous')"
+assert_eq "suggest returns null for out-of-policy context" "null" "$(printf '%s' "$suggest_personal" | jq -r '.recommended')"
+
+# ---------------------------------------------------------------------------
+section "8. Merge secret-deduplication & tie ambiguity"
+# ---------------------------------------------------------------------------
+REEXPORT_FILE="${TMP_DIR}/ente-reexport.txt"
+cat > "$REEXPORT_FILE" <<'EOF'
+otpauth://totp/GitHub:alice-work?secret=JBSWY3DPEHPK3PXP&issuer=GitHub&codeDisplay=%7B%22tags%22%3A%5B%22Work%22%5D%2C%22note%22%3A%22Original+note%22%7D
+otpauth://totp/GitHub:alice-second?secret=JBSWY3DPEHPK3PXU&issuer=GitHub&codeDisplay=%7B%22tags%22%3A%5B%22Work%22%5D%2C%22note%22%3A%22Second+GitHub+account%22%7D
+otpauth://totp/Cloudflare:alice%40example.com?secret=JBSWY3DPEHPK3PXT&issuer=Cloudflare&codeDisplay=%7B%22tags%22%3A%5B%22Personal%22%5D%7D
+EOF
+"$CLI" import "$REEXPORT_FILE" --merge --delete-source >/dev/null 2>&1
+assert_eq "merge deduplicates renamed secret (total 5, not 6)" "5" "$(jq 'length' "${TOUCH_OTP_DIR}/index.json")"
+assert_eq "merge preserves renamed alias work-github" "true" "$(jq 'has("work-github") and (has("work-github-alice-work") | not)' "${TOUCH_OTP_DIR}/index.json")"
+assert_eq "merge preserves custom note on renamed alias" "Engineering GitHub (https://docs.example.com)" "$(jq -r '.["work-github"].note' "${TOUCH_OTP_DIR}/index.json")"
+
+"$CLI" meta work-github-alice-second --domains "github.com" >/dev/null 2>&1
+suggest_tie="$("$CLI" suggest --agent --context "https://github.com/login" --json)"
+assert_eq "suggest flags ambiguous=true when 2 Work entries share github.com" "true" "$(printf '%s' "$suggest_tie" | jq -r '.ambiguous')"
+
+# ---------------------------------------------------------------------------
+section "9. remove & reindex"
+# ---------------------------------------------------------------------------
+"$CLI" remove work-github-alice-second >/dev/null 2>&1
+assert_eq "remove deletes entry from index (total 4)" "4" "$(jq 'length' "${TOUCH_OTP_DIR}/index.json")"
+rm -f "${TOUCH_OTP_DIR}/index.json"
+"$CLI" reindex >/dev/null 2>&1
+assert_eq "reindex rebuilds index.json from encrypted vault" "4" "$(jq 'length' "${TOUCH_OTP_DIR}/index.json")"
+
+# ---------------------------------------------------------------------------
+section "10. TUI (fzf --exact) search pipeline regression"
+# ---------------------------------------------------------------------------
+if command -v fzf >/dev/null 2>&1; then
+  fzf_rows="$(python3 - "${TOUCH_OTP_DIR}/index.json" <<'PY'
+import json, sys
+idx = json.load(open(sys.argv[1]))
+for alias, m in sorted(idx.items()):
+    tags = m.get("tags") or []
+    tag_s = f"[{tags[0]}]" if tags else ""
+    parts = [p for p in [m.get("note",""), m.get("account",""), " ".join(m.get("domains") or [])] if p]
+    display = f"  {alias:26} {tag_s:11} {m.get('issuer',''):18} {' · '.join(parts)}"
+    print(f"{alias}\t{display}")
+PY
+)"
+  org_hits="$(printf '%s\n' "$fzf_rows" | fzf --ansi --exact --tiebreak=begin,length,index --delimiter=$'\t' --with-nth=2 --filter="org" | cut -f1)"
+  assert_eq "fzf --exact 'org' matches only Work-Org entry" "work-org-aws-work-prod-root" "$org_hits"
+  cjk_hits="$(printf '%s\n' "$fzf_rows" | fzf --ansi --exact --tiebreak=begin,length,index --delimiter=$'\t' --with-nth=2 --filter="密码库" | cut -f1)"
+  assert_eq "fzf --exact CJK note matches Personal entry" "personal-bitwarden-alice" "$cjk_hits"
+fi
+
+# ---------------------------------------------------------------------------
+section "11. GUI picker AppleScript fallback (including non-recommended leading spaces)"
+# ---------------------------------------------------------------------------
+cat > "${MOCK_BIN}/osascript" <<'MOCK'
+#!/usr/bin/env bash
+script="${2:-}"
+if [[ "$script" == *"choose from list"* ]]; then
+  python3 - "$script" <<'PY'
+import re, sys
+s = sys.argv[1]
+m = re.search(r'set itemList to \{"((?:\\.|[^"\\])*)"', s)
+if m:
+    print(m.group(1).replace('\\"', '"').replace('\\\\', '\\'))
+PY
+fi
+MOCK
+chmod 755 "${MOCK_BIN}/osascript"
+TOUCH_OTP_FORCE_APPLESCRIPT=1 TOUCH_OTP_TEST_CLIP="${TMP_DIR}/clip-gui.txt" PATH="${MOCK_BIN}:${PATH}" "$CLI" gui-pick >/dev/null 2>&1
+assert_eq "gui-pick AppleScript fallback copies valid 6-digit OTP" "6" "$(tr -d '\r\n' < "${TMP_DIR}/clip-gui.txt" | wc -c | tr -d ' ')"
+
+# ---------------------------------------------------------------------------
+section "12. Optional bws sync token-isolation guard"
+# ---------------------------------------------------------------------------
+assert_fails "sync refuses reusing daily BWS_ACCESS_TOKEN" env BWS_ACCESS_TOKEN="daily-token-123" TOUCH_OTP_ARCHIVE_BWS_TOKEN="daily-token-123" "$CLI" sync --dry-run
+
+# ---------------------------------------------------------------------------
+section "13. Swift native global hotkey & search palette unit tests"
+# ---------------------------------------------------------------------------
+if [[ "$(uname -s)" == "Darwin" ]] && command -v swiftc >/dev/null 2>&1; then
+  HOTKEY_TEST_BIN="${TMP_DIR}/touch-otp-hotkey"
+  swiftc -O -framework AppKit -framework Carbon "${REPO_DIR}/hotkey/touch-otp-hotkey.swift" -o "$HOTKEY_TEST_BIN"
+  assert_eq "hotkey --check validates cmd+shift+f12" "OK cmd+shift+f12 keyCode=111 modifiers=768" "$("$HOTKEY_TEST_BIN" --key cmd+shift+f12 --check)"
+  assert_fails "hotkey --check rejects invalid combo" "$HOTKEY_TEST_BIN" --key invalidkey --check
+  swift_res="$("$HOTKEY_TEST_BIN" --self-test)"
+  assert_contains "Swift --self-test passes all parser/ranking/search assertions" "SWIFT_SELF_TEST_OK" "$swift_res"
+fi
+
+# ---------------------------------------------------------------------------
+section "14. Policy reset"
+# ---------------------------------------------------------------------------
+"$CLI" policy clear-agent-tags >/dev/null 2>&1
+assert_eq "clear-agent-tags restores deny-all" "0" "$("$CLI" list --agent --json | jq 'length')"
+
+printf '\nResults: %d passed, %d failed\n' "$PASS" "$FAIL"
+[[ "$FAIL" -eq 0 ]]
