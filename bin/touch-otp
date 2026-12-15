@@ -18,7 +18,7 @@ umask 077
 
 export PATH="${PATH}:/opt/homebrew/bin:/usr/local/bin:${HOME}/.local/bin"
 
-VERSION="0.3.0"
+VERSION="0.3.1"
 CONFIG_DIR="${TOUCH_OTP_DIR:-${HOME}/.config/touch-otp}"
 KEY_FILE="${CONFIG_DIR}/se.key"
 VAULT_FILE="${CONFIG_DIR}/vault.json.age"

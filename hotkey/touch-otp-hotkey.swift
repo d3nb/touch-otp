@@ -899,6 +899,14 @@ final class FloatingPanel: NSPanel {
     }
 }
 
+final class DynamicVisualEffectView: NSVisualEffectView {
+    var onAppearanceChanged: (() -> Void)?
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        onAppearanceChanged?()
+    }
+}
+
 final class TagBadgeView: NSView {
     private let label = NSTextField(labelWithString: "")
 
@@ -930,15 +938,18 @@ final class TagBadgeView: NSView {
         isHidden = false
         label.stringValue = tag
 
-        let color = badgeColor(for: tag)
+        let appearance = window?.effectiveAppearance ?? NSApp.effectiveAppearance
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let color = badgeColor(for: tag, isDark: isDark)
         label.textColor = color
-        layer?.backgroundColor = color.withAlphaComponent(0.14).cgColor
-        layer?.borderColor = color.withAlphaComponent(0.32).cgColor
+        appearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = color.withAlphaComponent(isDark ? 0.16 : 0.12).cgColor
+            layer?.borderColor = color.withAlphaComponent(isDark ? 0.34 : 0.28).cgColor
+        }
     }
 
-    private func badgeColor(for tag: String) -> NSColor {
+    private func badgeColor(for tag: String, isDark: Bool) -> NSColor {
         let lower = tag.lowercased()
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         if lower == "personal" {
             return isDark ? NSColor(calibratedRed: 0.30, green: 0.85, blue: 0.48, alpha: 1.0) : .systemGreen
         }
@@ -1052,18 +1063,21 @@ final class OTPRowView: NSTableCellView {
         aliasLeadingToStar.isActive = entry.isRecommended
 
         enterHint.isHidden = !isSelected
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        if isSelected {
-            if isDark {
-                card.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.11).cgColor
-                card.layer?.borderColor = NSColor.white.withAlphaComponent(0.20).cgColor
+        let appearance = window?.effectiveAppearance ?? NSApp.effectiveAppearance
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        appearance.performAsCurrentDrawingAppearance {
+            if isSelected {
+                if isDark {
+                    card.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.11).cgColor
+                    card.layer?.borderColor = NSColor.white.withAlphaComponent(0.20).cgColor
+                } else {
+                    card.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.13).cgColor
+                    card.layer?.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.34).cgColor
+                }
             } else {
-                card.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.14).cgColor
-                card.layer?.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.35).cgColor
+                card.layer?.backgroundColor = NSColor.clear.cgColor
+                card.layer?.borderColor = NSColor.clear.cgColor
             }
-        } else {
-            card.layer?.backgroundColor = NSColor.clear.cgColor
-            card.layer?.borderColor = NSColor.clear.cgColor
         }
     }
 }
@@ -1082,6 +1096,10 @@ final class SettingsPanelController: NSObject, NSWindowDelegate {
     private let statusLabel = NSTextField(labelWithString: "")
     private let autoPasteSwitch = NSSwitch()
     private let axStatusLabel = NSTextField(labelWithString: "")
+    private var visualView: DynamicVisualEffectView!
+    private let div1 = NSView()
+    private let div2 = NSView()
+    private let pillContainer = NSView()
 
     private var isRecording = false
     private var keyMonitor: Any?
@@ -1128,7 +1146,7 @@ final class SettingsPanelController: NSObject, NSWindowDelegate {
             }
         }
 
-        let visual = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        let visual = DynamicVisualEffectView(frame: NSRect(x: 0, y: 0, width: width, height: height))
         visual.material = .popover
         visual.blendingMode = .behindWindow
         visual.state = .active
@@ -1136,7 +1154,10 @@ final class SettingsPanelController: NSObject, NSWindowDelegate {
         visual.layer?.cornerRadius = 14
         visual.layer?.masksToBounds = true
         visual.layer?.borderWidth = 1
-        visual.layer?.borderColor = NSColor.labelColor.withAlphaComponent(0.16).cgColor
+        visual.onAppearanceChanged = { [weak self] in
+            self?.applyThemeColors()
+        }
+        visualView = visual
         panel.contentView = visual
 
         // Header
@@ -1163,9 +1184,7 @@ final class SettingsPanelController: NSObject, NSWindowDelegate {
         }
         visual.addSubview(closeBtn)
 
-        let div1 = NSView()
         div1.wantsLayer = true
-        div1.layer?.backgroundColor = NSColor.separatorColor.cgColor
         div1.translatesAutoresizingMaskIntoConstraints = false
         visual.addSubview(div1)
 
@@ -1176,12 +1195,9 @@ final class SettingsPanelController: NSObject, NSWindowDelegate {
         keyTitle.translatesAutoresizingMaskIntoConstraints = false
         visual.addSubview(keyTitle)
 
-        let pillContainer = NSView()
         pillContainer.wantsLayer = true
         pillContainer.layer?.cornerRadius = 7
         pillContainer.layer?.borderWidth = 1
-        pillContainer.layer?.borderColor = NSColor.separatorColor.cgColor
-        pillContainer.layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.35).cgColor
         pillContainer.translatesAutoresizingMaskIntoConstraints = false
         visual.addSubview(pillContainer)
 
@@ -1202,9 +1218,7 @@ final class SettingsPanelController: NSObject, NSWindowDelegate {
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
         visual.addSubview(statusLabel)
 
-        let div2 = NSView()
         div2.wantsLayer = true
-        div2.layer?.backgroundColor = NSColor.separatorColor.cgColor
         div2.translatesAutoresizingMaskIntoConstraints = false
         visual.addSubview(div2)
 
@@ -1305,10 +1319,24 @@ final class SettingsPanelController: NSObject, NSWindowDelegate {
             hintLabel.leadingAnchor.constraint(equalTo: visual.leadingAnchor, constant: 18),
             hintLabel.bottomAnchor.constraint(equalTo: visual.bottomAnchor, constant: -12),
         ])
+        applyThemeColors()
+    }
+
+    private func applyThemeColors() {
+        let appearance = visualView.effectiveAppearance
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        appearance.performAsCurrentDrawingAppearance {
+            visualView.layer?.borderColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.18 : 0.14).cgColor
+            div1.layer?.backgroundColor = NSColor.separatorColor.cgColor
+            div2.layer?.backgroundColor = NSColor.separatorColor.cgColor
+            pillContainer.layer?.borderColor = NSColor.separatorColor.cgColor
+            pillContainer.layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(isDark ? 0.35 : 0.65).cgColor
+        }
     }
 
     func show(relativeTo parentFrame: NSRect) {
         stopRecording(restoreHotkey: false)
+        applyThemeColors()
         refreshState()
         let x = parentFrame.midX - panel.frame.width / 2
         let y = parentFrame.midY - panel.frame.height / 2
@@ -1441,6 +1469,9 @@ final class PaletteController: NSObject, NSTableViewDataSource, NSTableViewDeleg
     var currentConfig: HotkeyConfig
 
     private var panel: FloatingPanel!
+    private var visualView: DynamicVisualEffectView!
+    private let topDivider = NSView()
+    private let bottomDivider = NSView()
     private var searchField: NSTextField!
     private var countBadge: NSTextField!
     private var tableView: NSTableView!
@@ -1492,7 +1523,7 @@ final class PaletteController: NSObject, NSTableViewDataSource, NSTableViewDeleg
             self?.dismiss(restorePreviousApp: true)
         }
 
-        let visual = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        let visual = DynamicVisualEffectView(frame: NSRect(x: 0, y: 0, width: width, height: height))
         visual.material = .popover
         visual.blendingMode = .behindWindow
         visual.state = .active
@@ -1500,7 +1531,11 @@ final class PaletteController: NSObject, NSTableViewDataSource, NSTableViewDeleg
         visual.layer?.cornerRadius = 16
         visual.layer?.masksToBounds = true
         visual.layer?.borderWidth = 1
-        visual.layer?.borderColor = NSColor.labelColor.withAlphaComponent(0.16).cgColor
+        visual.onAppearanceChanged = { [weak self] in
+            self?.applyThemeColors()
+            self?.tableView?.reloadData()
+        }
+        visualView = visual
         panel.contentView = visual
 
         // Header bar
@@ -1542,9 +1577,7 @@ final class PaletteController: NSObject, NSTableViewDataSource, NSTableViewDeleg
         countBadge.setContentHuggingPriority(.required, for: .horizontal)
         header.addSubview(countBadge)
 
-        let topDivider = NSView()
         topDivider.wantsLayer = true
-        topDivider.layer?.backgroundColor = NSColor.separatorColor.cgColor
         topDivider.translatesAutoresizingMaskIntoConstraints = false
         visual.addSubview(topDivider)
 
@@ -1588,9 +1621,7 @@ final class PaletteController: NSObject, NSTableViewDataSource, NSTableViewDeleg
         emptyLabel.translatesAutoresizingMaskIntoConstraints = false
         visual.addSubview(emptyLabel)
 
-        let bottomDivider = NSView()
         bottomDivider.wantsLayer = true
-        bottomDivider.layer?.backgroundColor = NSColor.separatorColor.cgColor
         bottomDivider.translatesAutoresizingMaskIntoConstraints = false
         visual.addSubview(bottomDivider)
 
@@ -1691,6 +1722,17 @@ final class PaletteController: NSObject, NSTableViewDataSource, NSTableViewDeleg
             settingsButton.widthAnchor.constraint(equalToConstant: 18),
             settingsButton.heightAnchor.constraint(equalToConstant: 18),
         ])
+        applyThemeColors()
+    }
+
+    private func applyThemeColors() {
+        let appearance = visualView.effectiveAppearance
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        appearance.performAsCurrentDrawingAppearance {
+            visualView.layer?.borderColor = NSColor.labelColor.withAlphaComponent(isDark ? 0.18 : 0.14).cgColor
+            topDivider.layer?.backgroundColor = NSColor.separatorColor.cgColor
+            bottomDivider.layer?.backgroundColor = NSColor.separatorColor.cgColor
+        }
     }
 
     func toggle() {
@@ -1702,6 +1744,7 @@ final class PaletteController: NSObject, NSTableViewDataSource, NSTableViewDeleg
     }
 
     func show() {
+        applyThemeColors()
         writeRuntimeState(autoPasteEnabled: currentConfig.autoPaste)
         previousApp = NSWorkspace.shared.frontmostApplication
         var focusedElement: AXUIElement? = nil
