@@ -109,7 +109,7 @@ printf 'Running touch-otp test suite (TOUCH_OTP_DIR=%s)\n' "$TOUCH_OTP_DIR"
 # ---------------------------------------------------------------------------
 section "1. CLI basics, version, help, status & permissions"
 # ---------------------------------------------------------------------------
-assert_eq "version output" "touch-otp 0.3.1" "$("$CLI" --version)"
+assert_eq "version output" "touch-otp 0.3.2" "$("$CLI" --version)"
 assert_contains "help lists hotkey command" "hotkey [action]" "$("$CLI" --help)"
 assert_fails "unknown command exits non-zero" "$CLI" nonexistent-subcmd
 assert_contains "status reports config dir" "$TOUCH_OTP_DIR" "$("$CLI" status)"

@@ -667,20 +667,55 @@ func inspectFocusedInput(pid: pid_t, bundleId: String? = nil, logContext: String
     }
 
     let role = axStringAttribute(focusedEl, kAXRoleAttribute)
-    let subrole = axStringAttribute(focusedEl, kAXSubroleAttribute)
-    let value = axStringAttribute(focusedEl, kAXValueAttribute)
-    let placeholder = axStringAttribute(focusedEl, kAXPlaceholderValueAttribute)
-    let numChars = axIntAttribute(focusedEl, kAXNumberOfCharactersAttribute)
-    let isEnabled = axBoolAttribute(focusedEl, kAXEnabledAttribute, defaultValue: true)
+    let allowedRoles: Set<String> = ["AXTextField", "AXComboBox", "AXSearchField"]
+    let allowedSubroles: Set<String> = ["AXSecureTextField", "AXSearchField"]
 
+    // Fast short-circuit: skip remaining AX IPC roundtrips immediately for non-text controls
+    let roleMatch = role.map { allowedRoles.contains($0) } ?? false
+    let subrole: String? = roleMatch ? nil : axStringAttribute(focusedEl, kAXSubroleAttribute)
+    let subroleMatch = subrole.map { allowedSubroles.contains($0) } ?? false
+    guard roleMatch || subroleMatch else {
+        if let ctx = logContext {
+            fputs(
+                "touch-otp-hotkey: \(ctx) app=\(bundleId ?? "unknown") trusted=true role=\(role ?? "nil") subrole=\(subrole ?? "nil") -> auto_paste=false\n",
+                stderr
+            )
+        }
+        return FocusInspectionResult(state: .notInput, element: focusedEl)
+    }
+
+    let isEnabled = axBoolAttribute(focusedEl, kAXEnabledAttribute, defaultValue: true)
+    guard isEnabled else {
+        if let ctx = logContext {
+            fputs("touch-otp-hotkey: \(ctx) app=\(bundleId ?? "unknown") trusted=true role=\(role ?? "nil") enabled=false -> auto_paste=false\n", stderr)
+        }
+        return FocusInspectionResult(state: .notInput, element: focusedEl)
+    }
+
+    // Fast editability check: AXValue settable is true on 99% of inputs in 1 IPC
     let isEditable: Bool
-    if axOptionalBoolAttribute(focusedEl, "AXReadOnly") == true {
+    if axAttributeIsSettable(focusedEl, kAXValueAttribute) || axAttributeIsSettable(focusedEl, kAXSelectedTextAttribute) {
+        isEditable = true
+    } else if axOptionalBoolAttribute(focusedEl, "AXReadOnly") == true {
         isEditable = false
-    } else if let explicitEditable = axOptionalBoolAttribute(focusedEl, "AXEditable") {
-        isEditable = explicitEditable
     } else {
-        isEditable = axAttributeIsSettable(focusedEl, kAXValueAttribute) ||
-                     axAttributeIsSettable(focusedEl, kAXSelectedTextAttribute)
+        isEditable = axOptionalBoolAttribute(focusedEl, "AXEditable") ?? false
+    }
+    guard isEditable else {
+        if let ctx = logContext {
+            fputs("touch-otp-hotkey: \(ctx) app=\(bundleId ?? "unknown") trusted=true role=\(role ?? "nil") editable=false -> auto_paste=false\n", stderr)
+        }
+        return FocusInspectionResult(state: .notInput, element: focusedEl)
+    }
+
+    // Lazy emptiness check: skip Placeholder & NumberOfCharacters IPCs when AXValue is already ""
+    let value = axStringAttribute(focusedEl, kAXValueAttribute)
+    var placeholder: String? = nil
+    var numChars: Int? = nil
+    if value == nil {
+        numChars = axIntAttribute(focusedEl, kAXNumberOfCharactersAttribute)
+    } else if !(value!.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
+        placeholder = axStringAttribute(focusedEl, kAXPlaceholderValueAttribute)
     }
 
     let result = isEmptyEditableTextField(
@@ -695,7 +730,7 @@ func inspectFocusedInput(pid: pid_t, bundleId: String? = nil, logContext: String
     let state: FocusInspectionState = result ? .emptyInput : .notInput
     if let ctx = logContext {
         fputs(
-            "touch-otp-hotkey: \(ctx) app=\(bundleId ?? "unknown") trusted=true role=\(role ?? "nil") subrole=\(subrole ?? "nil") editable=\(isEditable) enabled=\(isEnabled) chars=\(numChars.map(String.init) ?? "nil") -> auto_paste=\(result)\n",
+            "touch-otp-hotkey: \(ctx) app=\(bundleId ?? "unknown") trusted=true role=\(role ?? "nil") editable=true chars=\(numChars.map(String.init) ?? (value?.count).map(String.init) ?? "nil") -> auto_paste=\(result)\n",
             stderr
         )
     }
@@ -759,7 +794,9 @@ func runGetAndCopy(
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: cliPath)
-        proc.arguments = ["get", alias, "--wait", "--copy", "--meta"]
+        // Auto-paste completes in <100ms, so only wait for next TOTP window when <=1s remains (avoids silent 5s stalls)
+        let minRem = shouldAutoPaste ? "2" : "4"
+        proc.arguments = ["get", alias, "--wait", "--min-remaining", minRem, "--copy", "--meta"]
         var env = ProcessInfo.processInfo.environment
         let home = env["HOME"] ?? NSHomeDirectory()
         let basePath = env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
@@ -796,22 +833,34 @@ func runGetAndCopy(
                 remaining = rem
             }
 
+            let postAuthStart = CFAbsoluteTimeGetCurrent()
             var pasted = false
             if shouldAutoPaste, let targetApp = previousApp,
                targetApp.processIdentifier != ProcessInfo.processInfo.processIdentifier {
-                DispatchQueue.main.sync {
-                    _ = targetApp.activate(options: [])
-                }
-                Thread.sleep(forTimeInterval: 0.16)
-
                 var frontPID: pid_t = -1
                 DispatchQueue.main.sync {
                     frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+                    if frontPID != targetApp.processIdentifier {
+                        _ = targetApp.activate(options: [])
+                    }
+                }
+                if frontPID != targetApp.processIdentifier {
+                    for _ in 0..<10 {
+                        Thread.sleep(forTimeInterval: 0.015)
+                        DispatchQueue.main.sync {
+                            frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+                        }
+                        if frontPID == targetApp.processIdentifier {
+                            break
+                        }
+                    }
                 }
                 if frontPID == targetApp.processIdentifier &&
                    inspectFocusedInput(pid: targetApp.processIdentifier, bundleId: targetApp.bundleIdentifier, logContext: "post-auth").state == .emptyInput {
                     pasted = postCmdV()
                 }
+                let postMs = Int((CFAbsoluteTimeGetCurrent() - postAuthStart) * 1000)
+                fputs("touch-otp-hotkey: post-auth done pasted=\(pasted) paste_ms=\(postMs) remaining=\(remaining)s\n", stderr)
             }
 
             if pasted {

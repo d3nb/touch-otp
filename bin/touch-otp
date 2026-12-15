@@ -18,7 +18,7 @@ umask 077
 
 export PATH="${PATH}:/opt/homebrew/bin:/usr/local/bin:${HOME}/.local/bin"
 
-VERSION="0.3.1"
+VERSION="0.3.2"
 CONFIG_DIR="${TOUCH_OTP_DIR:-${HOME}/.config/touch-otp}"
 KEY_FILE="${CONFIG_DIR}/se.key"
 VAULT_FILE="${CONFIG_DIR}/vault.json.age"
@@ -1668,32 +1668,41 @@ cmd_get() {
   local vault_json
   vault_json="$(decrypt_vault)"
 
-  if ! printf '%s\n' "$vault_json" | jq -e --arg a "$alias_name" 'has($a)' >/dev/null; then
-    local available
-    available="$(printf '%s\n' "$vault_json" | jq -r 'keys | join(", ")')"
-    die "alias '$alias_name' not found in vault (available: ${available:-none})"
-  fi
-
-  # Double-check policy against decrypted vault entry as defense in depth.
+  # Single jq pass to validate presence, enforce policy (if active), and extract TOTP fields
+  local allowed_json="[]" entry_tsv=""
   if [[ "$enforce" == "1" ]]; then
-    local allowed_json
     allowed_json="$(get_agent_allowed_tags_json)"
-    if ! printf '%s\n' "$vault_json" | jq -e --arg a "$alias_name" --argjson allowed "$allowed_json" '
-      (.[$a].tags // []) | map(tostring | ascii_downcase)
-      | any(.[]; . as $x | ($allowed | index($x)) != null)
-    ' >/dev/null 2>&1; then
-      unset vault_json
-      die "policy denied: alias '$alias_name' is not in agent_allowed_tags"
-    fi
   fi
-
-  local digits period algorithm secret
-  digits="$(printf '%s\n' "$vault_json" | jq -r --arg a "$alias_name" '.[$a].digits // 6')"
-  period="$(printf '%s\n' "$vault_json" | jq -r --arg a "$alias_name" '.[$a].period // 30')"
-  algorithm="$(printf '%s\n' "$vault_json" | jq -r --arg a "$alias_name" '.[$a].algorithm // "sha1"' | tr '[:upper:]' '[:lower:]')"
-  secret="$(printf '%s\n' "$vault_json" | jq -r --arg a "$alias_name" '.[$a].secret // ""' | tr -d '[:space:]-' | tr '[:lower:]' '[:upper:]')"
-
+  entry_tsv="$(printf '%s\n' "$vault_json" | jq -r \
+    --arg a "$alias_name" \
+    --arg enforce "$enforce" \
+    --argjson allowed "$allowed_json" '
+    if (has($a) | not) then
+      "MISSING\t" + (keys | join(", "))
+    elif ($enforce == "1" and (((.[$a].tags // []) | map(tostring | ascii_downcase) | any(.[]; . as $x | ($allowed | index($x)) != null)) | not)) then
+      "DENIED\t"
+    else
+      .[$a] as $e
+      | [
+          "OK",
+          (($e.digits // 6) | tostring),
+          (($e.period // 30) | tostring),
+          (($e.algorithm // "sha1") | tostring | ascii_downcase),
+          (($e.secret // "") | tostring | gsub("[[:space:]-]"; "") | ascii_upcase)
+        ] | join("\t")
+    end
+  ')"
   unset vault_json
+
+  local status_tag digits="" period="" algorithm="" secret=""
+  IFS=$'\t' read -r status_tag digits period algorithm secret <<< "$entry_tsv"
+  unset entry_tsv
+
+  if [[ "$status_tag" == "MISSING" ]]; then
+    die "alias '$alias_name' not found in vault (available: ${digits:-none})"
+  elif [[ "$status_tag" == "DENIED" ]]; then
+    die "policy denied: alias '$alias_name' is not in agent_allowed_tags"
+  fi
 
   [[ -n "$secret" ]] || die "entry '$alias_name' has an empty secret"
   [[ "$digits" =~ ^[0-9]+$ ]] || die "invalid digits for '$alias_name': $digits"
@@ -1731,13 +1740,8 @@ cmd_get() {
   fi
 
   if [[ "$as_meta" -eq 1 ]]; then
-    jq -n \
-      --arg alias "$alias_name" \
-      --arg code "$code" \
-      --argjson remaining "$remaining" \
-      --argjson period "$period" \
-      --argjson digits "$digits" \
-      '{alias: $alias, code: $code, remaining: $remaining, period: $period, digits: $digits}'
+    printf '{"alias":"%s","code":"%s","remaining":%d,"period":%d,"digits":%d}\n' \
+      "$alias_name" "$code" "$remaining" "$period" "$digits"
   else
     printf '%s\n' "$code"
   fi
