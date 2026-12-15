@@ -1,5 +1,7 @@
 # touch-otp
 
+![TouchOTP](assets/icon.png)
+
 [English](README.md) | [简体中文](README_CN.md)
 
 **Apple Silicon Secure Enclave (Touch ID) gated TOTP CLI for both humans and AI Agents.**
@@ -122,7 +124,7 @@ touch-otp hotkey install --key cmd+shift+f12   # or: --key ctrl+opt+o
 touch-otp hotkey status
 ```
 
-When triggered, the floating palette inspects your frontmost browser tab URL (Chrome / Arc / Safari / Brave / Edge / Chromium), pre-selects the top matching entry, lets you narrow with **space-separated multi-keyword search** (e.g. `git work`), prompts Touch ID, copies the 6-digit OTP to the clipboard, and shows a brief macOS notification with remaining seconds.
+When triggered, the floating palette inspects your frontmost browser tab URL (any Chromium / WebKit / Firefox browser via Accessibility when granted, with AppleScript fallback for Chrome / Arc / Safari / Brave / Edge / Chromium), pre-selects the top matching entry, lets you narrow with **space-separated multi-keyword search** (e.g. `git work`), prompts Touch ID, copies the 6-digit OTP to the clipboard, and shows a brief macOS notification with remaining seconds.
 
 - **Optional Auto-Paste into Empty Inputs**: Run `touch-otp hotkey setup-auto-paste` to open **System Settings → Privacy & Security → Accessibility** and reveal `~/.config/touch-otp/TouchOTP.app` in Finder, drag `TouchOTP.app` into the Accessibility list, then run `touch-otp hotkey restart`. Once granted, `touch-otp` detects whether your cursor was in an **empty editable text field** (such as a browser OTP input box—never multi-line editors or chat `AXTextArea`), re-verifies focus after Touch ID, and automatically pastes the 6-digit code via `Cmd+V` (while still keeping it in the clipboard). Without Accessibility permission—or when installed with `--no-auto-paste`—it cleanly falls back to copy-only with zero prompts. Note that recompiling `TouchOTP.app` on upgrade requires re-adding or re-toggling it in Accessibility.
 - To remove the daemon anytime, run `touch-otp hotkey uninstall`.

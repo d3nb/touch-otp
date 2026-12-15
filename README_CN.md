@@ -1,5 +1,7 @@
 # touch-otp
 
+![TouchOTP](assets/icon.png)
+
 [English](README.md) | [简体中文](README_CN.md)
 
 **面向人类与 AI Agent 的 macOS Touch ID（Apple Secure Enclave）硬件级 TOTP 命令行工具。**
@@ -121,7 +123,7 @@ touch-otp hotkey install --key cmd+shift+f12   # 也可换成 --key ctrl+opt+o
 touch-otp hotkey status
 ```
 
-按下快捷键后，悬浮面板会自动检测当前最前面浏览器标签页 URL（支持 Chrome / Arc / Safari / Brave / Edge / Chromium），默认高亮推荐匹配项，支持**空格多词实时过滤**，确认后弹出 Touch ID，自动复制验证码并弹出剩余有效秒数通知。
+按下快捷键后，悬浮面板会自动检测当前最前面浏览器标签页 URL（授予辅助功能后直接通用支持所有 Chromium / WebKit / Firefox 内核浏览器；未授权时自动降级用 AppleScript 支持 Chrome / Arc / Safari / Brave / Edge / Chromium），默认高亮推荐匹配项，支持**空格多词实时过滤**，确认后弹出 Touch ID，自动复制验证码并弹出剩余有效秒数通知。
 
 - **可选：空输入框自动填入（免再按 `Cmd+V`）**：执行 `touch-otp hotkey setup-auto-paste` 会一键打开「系统设置 → 隐私与安全性 → 辅助功能」并在访达中定位 `~/.config/touch-otp/TouchOTP.app`；把 `TouchOTP.app` 拖进辅助功能列表并打开开关后执行 `touch-otp hotkey restart` 即可生效。开启后，面板会在呼出前检测原焦点是否位于**空白且可编辑的单行文本输入框**（`AXTextField` / 密码框，避开多行编辑器与聊天框 `AXTextArea`），Touch ID 通过后二次核验原窗口与焦点仍为空输入框再自动执行 `Cmd+V` 填入（同时保留剪贴板备份）。未授权或安装时传入 `--no-auto-paste` 则无感退化为纯复制模式，绝不弹窗打扰。（注：升级重新编译 `TouchOTP.app` 后需在辅助功能里重新添加/勾选一次。）
 - 随时可通过 `touch-otp hotkey uninstall` 一键卸载。

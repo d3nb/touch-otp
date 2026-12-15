@@ -18,7 +18,7 @@ umask 077
 
 export PATH="${PATH}:/opt/homebrew/bin:/usr/local/bin:${HOME}/.local/bin"
 
-VERSION="0.2.0"
+VERSION="0.2.1"
 CONFIG_DIR="${TOUCH_OTP_DIR:-${HOME}/.config/touch-otp}"
 KEY_FILE="${CONFIG_DIR}/se.key"
 VAULT_FILE="${CONFIG_DIR}/vault.json.age"
@@ -159,7 +159,7 @@ def extract_domains(entry):
     seen = set()
     out = []
     def add_host(h):
-        h = (h or "").strip().lower().rstrip("/")
+        h = (h or "").strip().lower().strip(".,;:)）]】>/")
         if ":" in h:
             h = h.split(":", 1)[0]
         if h and "." in h and re.fullmatch(r"[a-z0-9.-]+", h) and h not in seen:
@@ -173,7 +173,7 @@ def extract_domains(entry):
     for m in re.finditer(r"(?:^|\s)domains:([^\s]+)", note, flags=re.I):
         for part in m.group(1).split(","):
             add_host(part)
-    for m in re.finditer(r"https?://([^\s/]+)", note, flags=re.I):
+    for m in re.finditer(r"https?://([a-z0-9.-]+)(?::\d+)?", note, flags=re.I):
         add_host(m.group(1))
 
     issuer = str(entry.get("issuer") or "").strip()
@@ -200,6 +200,7 @@ for alias, entry in vault.items():
         "tags": list(entry.get("tags") or []),
         "domains": extract_domains(entry),
         "note": str(entry.get("note") or ""),
+        "pinned": bool(entry.get("pinned", False)),
     }
 print(json.dumps(index, ensure_ascii=False, indent=2))
 '
@@ -642,8 +643,8 @@ ctx_lower = ctx.lower()
 index = json.load(sys.stdin)
 
 ctx_hosts = set()
-for m in re.finditer(r"https?://([^\s/]+)", ctx_lower):
-    ctx_hosts.add(m.group(1).split(":", 1)[0])
+for m in re.finditer(r"https?://([a-z0-9.-]+)(?::\d+)?", ctx_lower):
+    ctx_hosts.add(m.group(1))
 for m in re.finditer(r"(?:^|[\s@/])([a-z0-9-]+(?:\.[a-z0-9-]+)+)(?:[:/\s]|$)", ctx_lower):
     ctx_hosts.add(m.group(1))
 
@@ -710,9 +711,10 @@ for alias, meta in index.items():
         "domains": meta.get("domains", []),
         "tags": meta.get("tags", []),
         "note": meta.get("note", ""),
+        "pinned": bool(meta.get("pinned", False)),
     })
 
-candidates.sort(key=lambda c: (-c["score"], c["alias"]))
+candidates.sort(key=lambda c: (-c["score"], not c["pinned"], c["alias"]))
 positive = [c for c in candidates if c["score"] > 0]
 
 if not positive:
@@ -1293,13 +1295,21 @@ PY
       info "compiling native macOS TouchOTP.app hotkey helper..."
       local tmp_app="${CONFIG_DIR}/.TouchOTP.app.tmp.$$"
       TMP_FILES+=("$tmp_app")
-      mkdir -p "${tmp_app}/Contents/MacOS"
+      mkdir -p "${tmp_app}/Contents/MacOS" "${tmp_app}/Contents/Resources"
       swiftc -O -framework AppKit -framework ApplicationServices -framework Carbon "$swift_src" -o "${tmp_app}/Contents/MacOS/touch-otp-hotkey"
       chmod 755 "${tmp_app}/Contents/MacOS/touch-otp-hotkey"
 
-      python3 - "${tmp_app}/Contents/Info.plist" "$label" "$VERSION" <<'PY'
+      local icon_src="${repo_root}/assets/AppIcon.icns"
+      local has_icon="0"
+      if [[ -f "$icon_src" ]]; then
+        cp "$icon_src" "${tmp_app}/Contents/Resources/AppIcon.icns"
+        chmod 644 "${tmp_app}/Contents/Resources/AppIcon.icns"
+        has_icon="1"
+      fi
+
+      python3 - "${tmp_app}/Contents/Info.plist" "$label" "$VERSION" "$has_icon" <<'PY'
 import plistlib, sys
-plist_path, label, version = sys.argv[1:4]
+plist_path, label, version, has_icon = sys.argv[1:5]
 info_plist = {
     "CFBundleDevelopmentRegion": "en",
     "CFBundleDisplayName": "TouchOTP",
@@ -1314,6 +1324,8 @@ info_plist = {
     "LSUIElement": True,
     "NSHighResolutionCapable": True,
 }
+if has_icon == "1":
+    info_plist["CFBundleIconFile"] = "AppIcon"
 with open(plist_path, "wb") as f:
     plistlib.dump(info_plist, f)
 PY
@@ -1334,6 +1346,7 @@ PY
 
       rm -rf "$app_bundle" "$legacy_bin_path"
       mv -f "$tmp_app" "$app_bundle"
+      touch "$app_bundle"
 
       python3 - "$plist_path" "$label" "$bin_path" "$key_combo" "$cli_exec" "$log_path" "$no_auto_paste" <<'PY'
 import plistlib, sys
@@ -2036,6 +2049,7 @@ for line in sys.stdin:
     tags = []
     note = (qs.get("note", [""])[0] or "").strip()
     trashed = False
+    pinned = False
 
     cd_raw = qs.get("codeDisplay", [""])[0]
     if cd_raw:
@@ -2044,6 +2058,8 @@ for line in sys.stdin:
             if isinstance(cd, dict):
                 if cd.get("trashed") is True:
                     trashed = True
+                if cd.get("pinned") is True:
+                    pinned = True
                 if isinstance(cd.get("tags"), list):
                     tags.extend(str(t).strip() for t in cd["tags"] if str(t).strip())
                 if cd.get("note") and not note:
@@ -2076,6 +2092,22 @@ for line in sys.stdin:
         skipped_filter += 1
         continue
 
+    note_domains = []
+    seen_d = set()
+    def add_note_host(h):
+        h = (h or "").strip().lower().strip(".,;:)）]】>/")
+        if ":" in h:
+            h = h.split(":", 1)[0]
+        if h and "." in h and re.fullmatch(r"[a-z0-9.-]+", h) and h not in seen_d:
+            seen_d.add(h)
+            note_domains.append(h)
+
+    for m in re.finditer(r"(?:^|\s)domains:([^\s]+)", note, flags=re.I):
+        for part in m.group(1).split(","):
+            add_note_host(part)
+    for m in re.finditer(r"https?://([a-z0-9.-]+)(?::\d+)?", note, flags=re.I):
+        add_note_host(m.group(1))
+
     alias = derive_alias(issuer, account, note, uniq_tags, used_aliases)
     vault[alias] = {
         "issuer": issuer,
@@ -2085,7 +2117,9 @@ for line in sys.stdin:
         "period": period,
         "algorithm": algo,
         "tags": uniq_tags,
+        "domains": note_domains,
         "note": note,
+        "pinned": pinned,
     }
 
 sys.stderr.write(
@@ -2136,8 +2170,9 @@ print(json.dumps(vault, ensure_ascii=False))
                   $item.value
                   + {
                       note: (if ($cur.note // "") != "" then $cur.note else ($item.value.note // "") end),
-                      domains: (if (($cur.domains // []) | length) > 0 then $cur.domains else ($item.value.domains // []) end),
-                      tags: (if (($item.value.tags // []) | length) > 0 then $item.value.tags else ($cur.tags // []) end)
+                      domains: ((($cur.domains // []) + ($item.value.domains // [])) | reduce .[] as $d ([]; if index($d) then . else . + [$d] end)),
+                      tags: (if (($item.value.tags // []) | length) > 0 then $item.value.tags else ($cur.tags // []) end),
+                      pinned: (if ($item.value | has("pinned")) then $item.value.pinned else ($cur.pinned // false) end)
                     }
                 )
             else

@@ -109,7 +109,7 @@ printf 'Running touch-otp test suite (TOUCH_OTP_DIR=%s)\n' "$TOUCH_OTP_DIR"
 # ---------------------------------------------------------------------------
 section "1. CLI basics, version, help, status & permissions"
 # ---------------------------------------------------------------------------
-assert_eq "version output" "touch-otp 0.2.0" "$("$CLI" --version)"
+assert_eq "version output" "touch-otp 0.2.1" "$("$CLI" --version)"
 assert_contains "help lists hotkey command" "hotkey [action]" "$("$CLI" --help)"
 assert_fails "unknown command exits non-zero" "$CLI" nonexistent-subcmd
 assert_contains "status reports config dir" "$TOUCH_OTP_DIR" "$("$CLI" status)"
@@ -232,6 +232,19 @@ assert_eq "merge preserves custom note on renamed alias" "Engineering GitHub (ht
 suggest_tie="$("$CLI" suggest --agent --context "https://github.com/login" --json)"
 assert_eq "suggest flags ambiguous=true when 2 Work entries share github.com" "true" "$(printf '%s' "$suggest_tie" | jq -r '.ambiguous')"
 
+# Ente Auth codeDisplay.pinned + CJK-punctuation-wrapped URL in note + --merge domain union
+cat > "${TMP_DIR}/ente-meta-update.txt" <<'EOF'
+otpauth://totp/GitHub:alice-work?secret=JBSWY3DPEHPK3PXP&issuer=GitHub&codeDisplay=%7B%22tags%22%3A%5B%22Work%22%5D%2C%22pinned%22%3Atrue%2C%22note%22%3A%22%E5%A0%A1%E5%9E%92%E6%9C%BA%EF%BC%88https%3A%2F%2Fops.example.internal%3A8443%2Fmfa%EF%BC%89%EF%BC%8C%E6%B5%8B%E8%AF%95%22%7D
+EOF
+"$CLI" import "${TMP_DIR}/ente-meta-update.txt" --merge >/dev/null 2>&1
+assert_eq "merge parses codeDisplay.pinned=true" "true" "$(jq -r '.["work-github"].pinned' "${TOUCH_OTP_DIR}/index.json")"
+assert_eq "merge preserves existing custom local note" "Engineering GitHub (https://docs.example.com)" "$(jq -r '.["work-github"].note' "${TOUCH_OTP_DIR}/index.json")"
+assert_eq "merge unions CJK-bracketed URL host from Ente note into domains" "ops.example.internal" "$(jq -r '.["work-github"].domains | map(select(. == "ops.example.internal")) | .[0] // ""' "${TOUCH_OTP_DIR}/index.json")"
+assert_eq "merge keeps original github.com domain alongside merged domain" "github.com" "$(jq -r '.["work-github"].domains | map(select(. == "github.com")) | .[0] // ""' "${TOUCH_OTP_DIR}/index.json")"
+suggest_merged="$("$CLI" suggest --agent --context "https://ops.example.internal/core/auth/login/mfa/?_=middleware" --json)"
+assert_eq "suggest uniquely matches newly merged note URL domain" "work-github" "$(printf '%s' "$suggest_merged" | jq -r '.recommended')"
+assert_eq "suggest marks unique merged URL match non-ambiguous" "false" "$(printf '%s' "$suggest_merged" | jq -r '.ambiguous')"
+
 # ---------------------------------------------------------------------------
 section "9. remove & reindex"
 # ---------------------------------------------------------------------------
@@ -310,7 +323,9 @@ if [[ "$(uname -s)" == "Darwin" ]] && command -v swiftc >/dev/null 2>&1; then
   ax_state="$("$HOTKEY_TEST_BIN" --check-accessibility)"
   assert_eq "hotkey --check-accessibility outputs GRANTED or NOT_GRANTED" "1" "$([[ "$ax_state" == "GRANTED" || "$ax_state" == "NOT_GRANTED" ]] && echo 1 || echo 0)"
   swift_res="$("$HOTKEY_TEST_BIN" --self-test)"
-  assert_contains "Swift --self-test passes all 30 parser/ranking/search/auto-paste assertions" "SWIFT_SELF_TEST_OK" "$swift_res"
+  assert_contains "Swift --self-test passes all 33 parser/ranking/search/auto-paste assertions" "SWIFT_SELF_TEST_OK" "$swift_res"
+  assert_eq "macOS AppIcon.icns asset is present" "1" "$([[ -f "${REPO_DIR}/assets/AppIcon.icns" ]] && echo 1 || echo 0)"
+  assert_eq "README icon.png asset is present" "1" "$([[ -f "${REPO_DIR}/assets/icon.png" ]] && echo 1 || echo 0)"
 fi
 
 # ---------------------------------------------------------------------------

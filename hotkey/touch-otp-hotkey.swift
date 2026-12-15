@@ -86,8 +86,31 @@ struct OTPEntry {
     let note: String
     let tags: [String]
     let domains: [String]
+    let pinned: Bool
     var score: Int = 0
     var isRecommended: Bool = false
+
+    init(
+        alias: String,
+        issuer: String,
+        account: String,
+        note: String,
+        tags: [String],
+        domains: [String],
+        pinned: Bool = false,
+        score: Int = 0,
+        isRecommended: Bool = false
+    ) {
+        self.alias = alias
+        self.issuer = issuer
+        self.account = account
+        self.note = note
+        self.tags = tags
+        self.domains = domains
+        self.pinned = pinned
+        self.score = score
+        self.isRecommended = isRecommended
+    }
 
     var searchBlob: String {
         ([alias, issuer, account, note] + tags + domains).joined(separator: " ").lowercased()
@@ -126,13 +149,103 @@ func loadIndexEntries() -> [OTPEntry] {
         let note = (meta["note"] as? String) ?? ""
         let tags = (meta["tags"] as? [String]) ?? []
         let domains = (meta["domains"] as? [String]) ?? []
-        entries.append(OTPEntry(alias: alias, issuer: issuer, account: account, note: note, tags: tags, domains: domains))
+        let pinned = (meta["pinned"] as? Bool) ?? false
+        entries.append(OTPEntry(alias: alias, issuer: issuer, account: account, note: note, tags: tags, domains: domains, pinned: pinned))
     }
     return entries.sorted { $0.alias.lowercased() < $1.alias.lowercased() }
 }
 
-func detectFrontBrowserURL(frontApp: NSRunningApplication?) -> String {
+func isHTTPURLString(_ raw: String?) -> String? {
+    guard let s = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else { return nil }
+    let low = s.lowercased()
+    guard low.hasPrefix("http://") || low.hasPrefix("https://") else { return nil }
+    return s
+}
+
+func axURLAttribute(_ el: AXUIElement, _ attr: String) -> String? {
+    var ref: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(el, attr as CFString, &ref) == .success, let val = ref else {
+        return nil
+    }
+    if let u = val as? URL { return isHTTPURLString(u.absoluteString) }
+    if let s = val as? String { return isHTTPURLString(s) }
+    return nil
+}
+
+func axElementAttribute(_ el: AXUIElement, _ attr: String) -> AXUIElement? {
+    var ref: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(el, attr as CFString, &ref) == .success,
+          let val = ref, CFGetTypeID(val) == AXUIElementGetTypeID() else {
+        return nil
+    }
+    return (val as! AXUIElement)
+}
+
+func axChildren(_ el: AXUIElement) -> [AXUIElement] {
+    var ref: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &ref) == .success,
+          let arr = ref as? [AnyObject] else {
+        return []
+    }
+    return arr.compactMap { item in
+        CFGetTypeID(item) == AXUIElementGetTypeID() ? (item as! AXUIElement) : nil
+    }
+}
+
+// Reads active web page URL directly via Accessibility (works for ALL Chromium/WebKit/Firefox browsers
+// including custom Chromium apps without needing per-browser AppleScript whitelists).
+func detectURLFromAX(pid: pid_t, focusedElement: AXUIElement?) -> String {
+    guard AXIsProcessTrusted() else { return "" }
+
+    // 1) Fast path: walk up AXParent from focused element to AXWebArea / AXWindow (<1ms)
+    var cur = focusedElement
+    var hops = 0
+    while let el = cur, hops < 16 {
+        if let u = axURLAttribute(el, "AXURL") ?? axURLAttribute(el, kAXDocumentAttribute) {
+            return u
+        }
+        cur = axElementAttribute(el, kAXParentAttribute)
+        hops += 1
+    }
+
+    // 2) Fallback: inspect AXFocusedWindow's AXDocument / shallow BFS for AXWebArea -> AXURL
+    let appEl = AXUIElementCreateApplication(pid)
+    guard let win = axElementAttribute(appEl, kAXFocusedWindowAttribute) else { return "" }
+    if let u = axURLAttribute(win, kAXDocumentAttribute) ?? axURLAttribute(win, "AXURL") {
+        return u
+    }
+
+    var queue: [(AXUIElement, Int)] = [(win, 0)]
+    var visited = 0
+    while !queue.isEmpty && visited < 48 {
+        let (node, depth) = queue.removeFirst()
+        visited += 1
+        if depth > 0 {
+            let role = axStringAttribute(node, kAXRoleAttribute)
+            if role == "AXWebArea" {
+                if let u = axURLAttribute(node, "AXURL") ?? axURLAttribute(node, kAXDocumentAttribute) {
+                    return u
+                }
+            }
+        }
+        if depth < 5 {
+            for child in axChildren(node).prefix(12) {
+                queue.append((child, depth + 1))
+            }
+        }
+    }
+    return ""
+}
+
+func detectFrontBrowserURL(frontApp: NSRunningApplication?, focusedElement: AXUIElement? = nil) -> String {
     guard let app = frontApp else { return "" }
+
+    // Prefer universal Accessibility URL detection when granted (supports all browsers, zero AppleScript prompt)
+    let axURL = detectURLFromAX(pid: app.processIdentifier, focusedElement: focusedElement)
+    if !axURL.isEmpty {
+        return axURL
+    }
+
     let bid = app.bundleIdentifier ?? ""
     let chromiumMap: [String: String] = [
         "com.google.Chrome": "Google Chrome",
@@ -217,6 +330,7 @@ func rankEntries(_ entries: [OTPEntry], context: String) -> ([OTPEntry], String)
 
     ranked.sort {
         if $0.score != $1.score { return $0.score > $1.score }
+        if $0.pinned != $1.pinned { return $0.pinned && !$1.pinned }
         return $0.alias.lowercased() < $1.alias.lowercased()
     }
 
@@ -260,6 +374,7 @@ func filterEntries(_ entries: [OTPEntry], query: String) -> [OTPEntry] {
     matched.sort {
         if $0.1 != $1.1 { return $0.1 > $1.1 }
         if $0.0.alias.count != $1.0.alias.count { return $0.0.alias.count < $1.0.alias.count }
+        if $0.0.pinned != $1.0.pinned { return $0.0.pinned && !$1.0.pinned }
         return $0.0.alias.lowercased() < $1.0.alias.lowercased()
     }
     return matched.map { $0.0 }
@@ -370,6 +485,17 @@ func queryFocusedAXElement(appEl: AXUIElement, pid: pid_t) -> AXUIElement? {
     return nil
 }
 
+enum FocusInspectionState {
+    case emptyInput
+    case coldUnknown
+    case notInput
+}
+
+struct FocusInspectionResult {
+    let state: FocusInspectionState
+    let element: AXUIElement?
+}
+
 func resolveFocusedAXElement(pid: pid_t) -> AXUIElement? {
     let appEl = AXUIElementCreateApplication(pid)
     var el = queryFocusedAXElement(appEl: appEl, pid: pid)
@@ -377,11 +503,12 @@ func resolveFocusedAXElement(pid: pid_t) -> AXUIElement? {
 
     // Chromium/Electron browsers lazily construct their web accessibility tree only after
     // AXEnhancedUserInterface or AXManualAccessibility is enabled on the application element.
+    // Cold-start initialization across IPC can take ~200-400ms; warm calls return immediately (<2ms).
     if el == nil || isContainerAXRole(initialRole) {
         AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
         AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-        for _ in 0..<5 {
-            Thread.sleep(forTimeInterval: 0.03)
+        for _ in 0..<12 {
+            Thread.sleep(forTimeInterval: 0.035)
             if let next = queryFocusedAXElement(appEl: appEl, pid: pid) {
                 el = next
                 let nextRole = axStringAttribute(next, kAXRoleAttribute)
@@ -394,19 +521,19 @@ func resolveFocusedAXElement(pid: pid_t) -> AXUIElement? {
     return el
 }
 
-func inspectFocusedInputIsEmpty(pid: pid_t, bundleId: String? = nil, logContext: String? = nil) -> Bool {
+func inspectFocusedInput(pid: pid_t, bundleId: String? = nil, logContext: String? = nil) -> FocusInspectionResult {
     let trusted = AXIsProcessTrusted()
     guard trusted else {
         if let ctx = logContext {
             fputs("touch-otp-hotkey: \(ctx) app=\(bundleId ?? "unknown") trusted=false -> auto_paste=false\n", stderr)
         }
-        return false
+        return FocusInspectionResult(state: .notInput, element: nil)
     }
     guard let focusedEl = resolveFocusedAXElement(pid: pid) else {
         if let ctx = logContext {
-            fputs("touch-otp-hotkey: \(ctx) app=\(bundleId ?? "unknown") trusted=true focused=none -> auto_paste=false\n", stderr)
+            fputs("touch-otp-hotkey: \(ctx) app=\(bundleId ?? "unknown") trusted=true focused=none -> state=cold_unknown\n", stderr)
         }
-        return false
+        return FocusInspectionResult(state: .coldUnknown, element: nil)
     }
 
     let role = axStringAttribute(focusedEl, kAXRoleAttribute)
@@ -435,13 +562,14 @@ func inspectFocusedInputIsEmpty(pid: pid_t, bundleId: String? = nil, logContext:
         isEnabled: isEnabled,
         numberOfCharacters: numChars
     )
+    let state: FocusInspectionState = result ? .emptyInput : .notInput
     if let ctx = logContext {
         fputs(
             "touch-otp-hotkey: \(ctx) app=\(bundleId ?? "unknown") trusted=true role=\(role ?? "nil") subrole=\(subrole ?? "nil") editable=\(isEditable) enabled=\(isEnabled) chars=\(numChars.map(String.init) ?? "nil") -> auto_paste=\(result)\n",
             stderr
         )
     }
-    return result
+    return FocusInspectionResult(state: state, element: focusedEl)
 }
 
 func writeRuntimeState(autoPasteEnabled: Bool) {
@@ -551,7 +679,7 @@ func runGetAndCopy(
                     frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
                 }
                 if frontPID == targetApp.processIdentifier &&
-                   inspectFocusedInputIsEmpty(pid: targetApp.processIdentifier, bundleId: targetApp.bundleIdentifier, logContext: "post-auth") {
+                   inspectFocusedInput(pid: targetApp.processIdentifier, bundleId: targetApp.bundleIdentifier, logContext: "post-auth").state == .emptyInput {
                     pasted = postCmdV()
                 }
             }
@@ -785,7 +913,7 @@ final class PaletteController: NSObject, NSTableViewDataSource, NSTableViewDeleg
     private var filteredEntries: [OTPEntry] = []
     private var selectedIndex: Int = 0
     private var previousApp: NSRunningApplication?
-    private var wasFocusedEmptyInput = false
+    private var preShowFocusState: FocusInspectionState = .notInput
     private var isVisible = false
 
     init(cliPath: String, pickOnceMode: Bool, autoPasteEnabled: Bool = true) {
@@ -1010,20 +1138,36 @@ final class PaletteController: NSObject, NSTableViewDataSource, NSTableViewDeleg
     func show() {
         writeRuntimeState(autoPasteEnabled: autoPasteEnabled)
         previousApp = NSWorkspace.shared.frontmostApplication
-        if autoPasteEnabled, let prev = previousApp,
+        var focusedElement: AXUIElement? = nil
+        if let prev = previousApp,
            prev.processIdentifier != ProcessInfo.processInfo.processIdentifier {
-            wasFocusedEmptyInput = inspectFocusedInputIsEmpty(
-                pid: prev.processIdentifier,
-                bundleId: prev.bundleIdentifier,
-                logContext: "pre-show"
-            )
+            if autoPasteEnabled {
+                let focusRes = inspectFocusedInput(
+                    pid: prev.processIdentifier,
+                    bundleId: prev.bundleIdentifier,
+                    logContext: "pre-show"
+                )
+                preShowFocusState = focusRes.state
+                focusedElement = focusRes.element
+            } else {
+                preShowFocusState = .notInput
+                if AXIsProcessTrusted() {
+                    focusedElement = queryFocusedAXElement(
+                        appEl: AXUIElementCreateApplication(prev.processIdentifier),
+                        pid: prev.processIdentifier
+                    )
+                }
+            }
         } else {
-            wasFocusedEmptyInput = false
+            preShowFocusState = .notInput
         }
 
-        let browserURL = detectFrontBrowserURL(frontApp: previousApp)
+        let browserURL = detectFrontBrowserURL(frontApp: previousApp, focusedElement: focusedElement)
         let loaded = loadIndexEntries()
         let (ranked, host) = rankEntries(loaded, context: browserURL)
+        if !host.isEmpty {
+            fputs("touch-otp-hotkey: context host=\(host) recommended=\(ranked.first?.isRecommended == true ? (ranked.first?.alias ?? "none") : "none")\n", stderr)
+        }
 
         allEntries = ranked
         filteredEntries = ranked
@@ -1035,7 +1179,7 @@ final class PaletteController: NSObject, NSTableViewDataSource, NSTableViewDeleg
         } else {
             footerLeft.stringValue = "touch-otp · Touch ID 硬件保护"
         }
-        footerRight.stringValue = wasFocusedEmptyInput
+        footerRight.stringValue = (preShowFocusState == .emptyInput)
             ? "↑↓ 选择  ·  ⏎ Touch ID 自动填入  ·  Esc 关闭"
             : "↑↓ 选择  ·  ⏎ Touch ID 复制  ·  Esc 关闭"
 
@@ -1073,7 +1217,7 @@ final class PaletteController: NSObject, NSTableViewDataSource, NSTableViewDeleg
         guard selectedIndex >= 0 && selectedIndex < filteredEntries.count else { return }
         let alias = filteredEntries[selectedIndex].alias
         let prev = previousApp
-        let shouldAutoPaste = wasFocusedEmptyInput
+        let shouldAutoPaste = autoPasteEnabled && (preShowFocusState == .emptyInput || preShowFocusState == .coldUnknown)
         isVisible = false
         panel.orderOut(nil)
         if let prev = prev, prev.processIdentifier != ProcessInfo.processInfo.processIdentifier {
@@ -1315,7 +1459,17 @@ if selfTest {
     expect(isContainerAXRole("AXWindow") && isContainerAXRole("AXWebArea") && isContainerAXRole(nil), "container roles trigger browser AX activation")
     expect(!isContainerAXRole("AXTextField") && !isContainerAXRole("AXSearchField"), "text field roles are leaf inputs")
 
-    print("SWIFT_SELF_TEST_OK (30 assertions passed)")
+    // 5. HTTP URL helper & pinned tie-breaker tests
+    expect(isHTTPURLString("https://ops.example.com/mfa") == "https://ops.example.com/mfa", "accepts https URL")
+    expect(isHTTPURLString("file:///tmp/a.html") == nil, "rejects file:// URL")
+    let samplePinned = [
+        OTPEntry(alias: "a-normal", issuer: "Example", account: "u1", note: "", tags: ["Work"], domains: [], pinned: false),
+        OTPEntry(alias: "z-pinned", issuer: "Example", account: "u2", note: "", tags: ["Work"], domains: [], pinned: true),
+    ]
+    let (rPinned, _) = rankEntries(samplePinned, context: "")
+    expect(rPinned.first?.alias == "z-pinned", "pinned entry ranks ahead on tied score")
+
+    print("SWIFT_SELF_TEST_OK (33 assertions passed)")
     exit(0)
 }
 
