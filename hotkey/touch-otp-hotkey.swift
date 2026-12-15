@@ -1,10 +1,13 @@
 import AppKit
+import ApplicationServices
 import Carbon
 import Darwin
 import Foundation
 
 // touch-otp-hotkey: Native macOS global hotkey daemon & Spotlight/Raycast-style floating search palette.
-// - Uses Carbon RegisterEventHotKey (zero Accessibility / Input Monitoring permissions).
+// - Uses Carbon RegisterEventHotKey (zero Accessibility / Input Monitoring permissions for copy-only mode).
+// - Optional auto-paste: when Accessibility permission is granted and the previously focused element
+//   is an empty editable text field (e.g. a browser OTP input), automatically pastes via Cmd+V after Touch ID.
 // - Reads only the secret-free ~/.config/touch-otp/index.json to display & search accounts instantly.
 // - On selection, delegates Touch ID decryption + clipboard copy to `touch-otp get <alias> --wait --copy --meta`.
 
@@ -256,14 +259,233 @@ func filterEntries(_ entries: [OTPEntry], query: String) -> [OTPEntry] {
     }
     matched.sort {
         if $0.1 != $1.1 { return $0.1 > $1.1 }
+        if $0.0.alias.count != $1.0.alias.count { return $0.0.alias.count < $1.0.alias.count }
         return $0.0.alias.lowercased() < $1.0.alias.lowercased()
     }
     return matched.map { $0.0 }
 }
 
+// MARK: - Optional Auto-Paste (Accessibility Empty TextField Detection)
+
+func isEmptyEditableTextField(
+    role: String?,
+    subrole: String?,
+    value: String?,
+    placeholder: String?,
+    isEditable: Bool,
+    isEnabled: Bool,
+    numberOfCharacters: Int? = nil
+) -> Bool {
+    guard isEnabled, isEditable else { return false }
+    let allowedRoles: Set<String> = ["AXTextField", "AXComboBox", "AXSearchField"]
+    let allowedSubroles: Set<String> = ["AXSecureTextField", "AXSearchField"]
+    let roleOK = (role.map { allowedRoles.contains($0) } ?? false) ||
+                 (subrole.map { allowedSubroles.contains($0) } ?? false)
+    guard roleOK else { return false }
+
+    let trimmed = (value ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    if !trimmed.isEmpty {
+        if let ph = placeholder {
+            let phTrimmed = ph.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !phTrimmed.isEmpty && trimmed == phTrimmed {
+                return true
+            }
+        }
+        return false
+    }
+    // Guard against AXSecureTextField hiding non-empty text as nil/empty AXValue while reporting char count > 0
+    if let n = numberOfCharacters, n > 0 {
+        return false
+    }
+    return true
+}
+
+func isContainerAXRole(_ role: String?) -> Bool {
+    guard let r = role, !r.isEmpty else { return true }
+    let containerRoles: Set<String> = [
+        "AXWindow", "AXWebArea", "AXGroup", "AXScrollArea",
+        "AXSplitGroup", "AXTabGroup", "AXApplication", "AXUnknown",
+        "AXSheet", "AXToolbar", "AXLayoutArea"
+    ]
+    return containerRoles.contains(r)
+}
+
+func axStringAttribute(_ el: AXUIElement, _ attr: String) -> String? {
+    var ref: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(el, attr as CFString, &ref) == .success, let val = ref else {
+        return nil
+    }
+    if let s = val as? String { return s }
+    if let n = val as? NSNumber { return n.stringValue }
+    return nil
+}
+
+func axIntAttribute(_ el: AXUIElement, _ attr: String) -> Int? {
+    var ref: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(el, attr as CFString, &ref) == .success, let val = ref else {
+        return nil
+    }
+    if let n = val as? NSNumber { return n.intValue }
+    return nil
+}
+
+func axOptionalBoolAttribute(_ el: AXUIElement, _ attr: String) -> Bool? {
+    var ref: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(el, attr as CFString, &ref) == .success, let val = ref else {
+        return nil
+    }
+    if let b = val as? Bool { return b }
+    if let n = val as? NSNumber { return n.boolValue }
+    return nil
+}
+
+func axBoolAttribute(_ el: AXUIElement, _ attr: String, defaultValue: Bool) -> Bool {
+    return axOptionalBoolAttribute(el, attr) ?? defaultValue
+}
+
+func axAttributeIsSettable(_ el: AXUIElement, _ attr: String) -> Bool {
+    var settable: DarwinBoolean = false
+    guard AXUIElementIsAttributeSettable(el, attr as CFString, &settable) == .success else {
+        return false
+    }
+    return settable.boolValue
+}
+
+func queryFocusedAXElement(appEl: AXUIElement, pid: pid_t) -> AXUIElement? {
+    var focusedRef: CFTypeRef?
+    if AXUIElementCopyAttributeValue(appEl, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+       let ref = focusedRef, CFGetTypeID(ref) == AXUIElementGetTypeID() {
+        return (ref as! AXUIElement)
+    }
+    let sysWide = AXUIElementCreateSystemWide()
+    var sysRef: CFTypeRef?
+    if AXUIElementCopyAttributeValue(sysWide, kAXFocusedUIElementAttribute as CFString, &sysRef) == .success,
+       let ref = sysRef, CFGetTypeID(ref) == AXUIElementGetTypeID() {
+        let el = ref as! AXUIElement
+        var elPid: pid_t = -1
+        if AXUIElementGetPid(el, &elPid) == .success && elPid == pid {
+            return el
+        }
+    }
+    return nil
+}
+
+func resolveFocusedAXElement(pid: pid_t) -> AXUIElement? {
+    let appEl = AXUIElementCreateApplication(pid)
+    var el = queryFocusedAXElement(appEl: appEl, pid: pid)
+    let initialRole = el.flatMap { axStringAttribute($0, kAXRoleAttribute) }
+
+    // Chromium/Electron browsers lazily construct their web accessibility tree only after
+    // AXEnhancedUserInterface or AXManualAccessibility is enabled on the application element.
+    if el == nil || isContainerAXRole(initialRole) {
+        AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+        AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        for _ in 0..<5 {
+            Thread.sleep(forTimeInterval: 0.03)
+            if let next = queryFocusedAXElement(appEl: appEl, pid: pid) {
+                el = next
+                let nextRole = axStringAttribute(next, kAXRoleAttribute)
+                if !isContainerAXRole(nextRole) {
+                    return next
+                }
+            }
+        }
+    }
+    return el
+}
+
+func inspectFocusedInputIsEmpty(pid: pid_t, bundleId: String? = nil, logContext: String? = nil) -> Bool {
+    let trusted = AXIsProcessTrusted()
+    guard trusted else {
+        if let ctx = logContext {
+            fputs("touch-otp-hotkey: \(ctx) app=\(bundleId ?? "unknown") trusted=false -> auto_paste=false\n", stderr)
+        }
+        return false
+    }
+    guard let focusedEl = resolveFocusedAXElement(pid: pid) else {
+        if let ctx = logContext {
+            fputs("touch-otp-hotkey: \(ctx) app=\(bundleId ?? "unknown") trusted=true focused=none -> auto_paste=false\n", stderr)
+        }
+        return false
+    }
+
+    let role = axStringAttribute(focusedEl, kAXRoleAttribute)
+    let subrole = axStringAttribute(focusedEl, kAXSubroleAttribute)
+    let value = axStringAttribute(focusedEl, kAXValueAttribute)
+    let placeholder = axStringAttribute(focusedEl, kAXPlaceholderValueAttribute)
+    let numChars = axIntAttribute(focusedEl, kAXNumberOfCharactersAttribute)
+    let isEnabled = axBoolAttribute(focusedEl, kAXEnabledAttribute, defaultValue: true)
+
+    let isEditable: Bool
+    if axOptionalBoolAttribute(focusedEl, "AXReadOnly") == true {
+        isEditable = false
+    } else if let explicitEditable = axOptionalBoolAttribute(focusedEl, "AXEditable") {
+        isEditable = explicitEditable
+    } else {
+        isEditable = axAttributeIsSettable(focusedEl, kAXValueAttribute) ||
+                     axAttributeIsSettable(focusedEl, kAXSelectedTextAttribute)
+    }
+
+    let result = isEmptyEditableTextField(
+        role: role,
+        subrole: subrole,
+        value: value,
+        placeholder: placeholder,
+        isEditable: isEditable,
+        isEnabled: isEnabled,
+        numberOfCharacters: numChars
+    )
+    if let ctx = logContext {
+        fputs(
+            "touch-otp-hotkey: \(ctx) app=\(bundleId ?? "unknown") trusted=true role=\(role ?? "nil") subrole=\(subrole ?? "nil") editable=\(isEditable) enabled=\(isEnabled) chars=\(numChars.map(String.init) ?? "nil") -> auto_paste=\(result)\n",
+            stderr
+        )
+    }
+    return result
+}
+
+func writeRuntimeState(autoPasteEnabled: Bool) {
+    let dir = configDir()
+    try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    let path = (dir as NSString).appendingPathComponent("hotkey-state.json")
+    let payload: [String: Any] = [
+        "pid": Int(ProcessInfo.processInfo.processIdentifier),
+        "accessibility_trusted": AXIsProcessTrusted(),
+        "auto_paste_enabled": autoPasteEnabled,
+        "updated_at": Int(Date().timeIntervalSince1970),
+    ]
+    guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) else {
+        return
+    }
+    let tmp = path + ".tmp.\(ProcessInfo.processInfo.processIdentifier)"
+    try? data.write(to: URL(fileURLWithPath: tmp), options: .atomic)
+    chmod(tmp, 0o600)
+    _ = rename(tmp, path)
+}
+
+func postCmdV() -> Bool {
+    guard AXIsProcessTrusted(),
+          let src = CGEventSource(stateID: .hidSystemState),
+          let keyDown = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: true),
+          let keyUp = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: false) else {
+        return false
+    }
+    keyDown.flags = .maskCommand
+    keyUp.flags = .maskCommand
+    keyDown.post(tap: .cghidEventTap)
+    keyUp.post(tap: .cghidEventTap)
+    return true
+}
+
 // MARK: - Running touch-otp get via PTY (human interactive session)
 
-func runGetAndCopy(cliPath: String, alias: String, onFinish: (() -> Void)? = nil) {
+func runGetAndCopy(
+    cliPath: String,
+    alias: String,
+    previousApp: NSRunningApplication? = nil,
+    shouldAutoPaste: Bool = false,
+    onFinish: (() -> Void)? = nil
+) {
     DispatchQueue.global(qos: .userInitiated).async {
         defer {
             if let onFinish = onFinish {
@@ -315,10 +537,36 @@ func runGetAndCopy(cliPath: String, alias: String, onFinish: (() -> Void)? = nil
                let rem = obj["remaining"] as? Int {
                 remaining = rem
             }
-            sendNotification(
-                title: "touch-otp · \(alias)",
-                body: "验证码已复制到剪贴板（有效期 \(remaining)s），直接 Cmd+V 粘贴"
-            )
+
+            var pasted = false
+            if shouldAutoPaste, let targetApp = previousApp,
+               targetApp.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+                DispatchQueue.main.sync {
+                    _ = targetApp.activate(options: [])
+                }
+                Thread.sleep(forTimeInterval: 0.16)
+
+                var frontPID: pid_t = -1
+                DispatchQueue.main.sync {
+                    frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+                }
+                if frontPID == targetApp.processIdentifier &&
+                   inspectFocusedInputIsEmpty(pid: targetApp.processIdentifier, bundleId: targetApp.bundleIdentifier, logContext: "post-auth") {
+                    pasted = postCmdV()
+                }
+            }
+
+            if pasted {
+                sendNotification(
+                    title: "touch-otp · \(alias)",
+                    body: "验证码已自动填入并复制（有效期 \(remaining)s）"
+                )
+            } else {
+                sendNotification(
+                    title: "touch-otp · \(alias)",
+                    body: "验证码已复制到剪贴板（有效期 \(remaining)s），直接 Cmd+V 粘贴"
+                )
+            }
         } else {
             let errText = (String(data: errData, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             if !errText.isEmpty && !errText.lowercased().contains("cancel") {
@@ -522,6 +770,7 @@ final class OTPRowView: NSTableCellView {
 final class PaletteController: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate, NSWindowDelegate {
     private let cliPath: String
     private let pickOnceMode: Bool
+    private let autoPasteEnabled: Bool
 
     private var panel: FloatingPanel!
     private var searchField: NSTextField!
@@ -529,17 +778,20 @@ final class PaletteController: NSObject, NSTableViewDataSource, NSTableViewDeleg
     private var tableView: NSTableView!
     private var scrollView: NSScrollView!
     private var footerLeft: NSTextField!
+    private var footerRight: NSTextField!
     private var emptyLabel: NSTextField!
 
     private var allEntries: [OTPEntry] = []
     private var filteredEntries: [OTPEntry] = []
     private var selectedIndex: Int = 0
     private var previousApp: NSRunningApplication?
+    private var wasFocusedEmptyInput = false
     private var isVisible = false
 
-    init(cliPath: String, pickOnceMode: Bool) {
+    init(cliPath: String, pickOnceMode: Bool, autoPasteEnabled: Bool = true) {
         self.cliPath = cliPath
         self.pickOnceMode = pickOnceMode
+        self.autoPasteEnabled = autoPasteEnabled
         super.init()
         buildUI()
     }
@@ -595,7 +847,7 @@ final class PaletteController: NSObject, NSTableViewDataSource, NSTableViewDeleg
         searchField.font = NSFont.systemFont(ofSize: 17.5, weight: .regular)
         searchField.textColor = .labelColor
         searchField.placeholderAttributedString = NSAttributedString(
-            string: "搜索动态口令（别名 / 域名 / 账号 / 标签 / 备注）...",
+            string: "搜索动态口令（空格分多词，如 git work）...",
             attributes: [
                 .foregroundColor: NSColor.secondaryLabelColor,
                 .font: NSFont.systemFont(ofSize: 17, weight: .regular)
@@ -685,7 +937,7 @@ final class PaletteController: NSObject, NSTableViewDataSource, NSTableViewDeleg
         footerLeft.translatesAutoresizingMaskIntoConstraints = false
         footer.addSubview(footerLeft)
 
-        let footerRight = NSTextField(labelWithString: "↑↓ 选择  ·  ⏎ Touch ID 取码  ·  Esc 关闭")
+        footerRight = NSTextField(labelWithString: "↑↓ 选择  ·  ⏎ Touch ID 取码  ·  Esc 关闭")
         footerRight.font = NSFont.systemFont(ofSize: 11, weight: .regular)
         footerRight.textColor = .tertiaryLabelColor
         footerRight.translatesAutoresizingMaskIntoConstraints = false
@@ -756,7 +1008,19 @@ final class PaletteController: NSObject, NSTableViewDataSource, NSTableViewDeleg
     }
 
     func show() {
+        writeRuntimeState(autoPasteEnabled: autoPasteEnabled)
         previousApp = NSWorkspace.shared.frontmostApplication
+        if autoPasteEnabled, let prev = previousApp,
+           prev.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            wasFocusedEmptyInput = inspectFocusedInputIsEmpty(
+                pid: prev.processIdentifier,
+                bundleId: prev.bundleIdentifier,
+                logContext: "pre-show"
+            )
+        } else {
+            wasFocusedEmptyInput = false
+        }
+
         let browserURL = detectFrontBrowserURL(frontApp: previousApp)
         let loaded = loadIndexEntries()
         let (ranked, host) = rankEntries(loaded, context: browserURL)
@@ -771,6 +1035,9 @@ final class PaletteController: NSObject, NSTableViewDataSource, NSTableViewDeleg
         } else {
             footerLeft.stringValue = "touch-otp · Touch ID 硬件保护"
         }
+        footerRight.stringValue = wasFocusedEmptyInput
+            ? "↑↓ 选择  ·  ⏎ Touch ID 自动填入  ·  Esc 关闭"
+            : "↑↓ 选择  ·  ⏎ Touch ID 复制  ·  Esc 关闭"
 
         // Dynamic height based on entry count (compact when few entries, scrollable when many)
         let visibleRows = max(3, min(7, filteredEntries.count))
@@ -806,12 +1073,18 @@ final class PaletteController: NSObject, NSTableViewDataSource, NSTableViewDeleg
         guard selectedIndex >= 0 && selectedIndex < filteredEntries.count else { return }
         let alias = filteredEntries[selectedIndex].alias
         let prev = previousApp
+        let shouldAutoPaste = wasFocusedEmptyInput
         isVisible = false
         panel.orderOut(nil)
         if let prev = prev, prev.processIdentifier != ProcessInfo.processInfo.processIdentifier {
             prev.activate(options: [])
         }
-        runGetAndCopy(cliPath: cliPath, alias: alias) { [weak self] in
+        runGetAndCopy(
+            cliPath: cliPath,
+            alias: alias,
+            previousApp: prev,
+            shouldAutoPaste: shouldAutoPaste
+        ) { [weak self] in
             if self?.pickOnceMode == true {
                 NSApp.terminate(nil)
             }
@@ -930,6 +1203,8 @@ func hotKeyHandler(
 var keyArg = "cmd+shift+f12"
 var execArg = (NSHomeDirectory() as NSString).appendingPathComponent(".local/bin/touch-otp")
 var checkOnly = false
+var checkAccessibility = false
+var autoPasteEnabled = true
 var pickOnce = false
 var selfTest = false
 
@@ -945,18 +1220,29 @@ while idx < args.count {
         if idx < args.count { execArg = args[idx] }
     case "--check":
         checkOnly = true
+    case "--check-accessibility":
+        checkAccessibility = true
+    case "--no-auto-paste":
+        autoPasteEnabled = false
+    case "--auto-paste":
+        autoPasteEnabled = true
     case "--pick-once":
         pickOnce = true
     case "--self-test":
         selfTest = true
     case "-h", "--help":
-        print("Usage: touch-otp-hotkey [--key <combo>] [--exec <touch-otp-path>] [--check] [--pick-once] [--self-test]")
+        print("Usage: touch-otp-hotkey [--key <combo>] [--exec <touch-otp-path>] [--no-auto-paste] [--check] [--check-accessibility] [--pick-once] [--self-test]")
         exit(0)
     default:
         fputs("touch-otp-hotkey: unknown argument: \(args[idx])\n", stderr)
         exit(1)
     }
     idx += 1
+}
+
+if checkAccessibility {
+    print(AXIsProcessTrusted() ? "GRANTED" : "NOT_GRANTED")
+    exit(0)
 }
 
 if selfTest {
@@ -993,17 +1279,43 @@ if selfTest {
     let (r2, _) = rankEntries(sample, context: "https://unknown.example.org/login")
     expect(r2.allSatisfy { !$0.isRecommended }, "no recommendation on unrelated domain")
 
-    // 3. Exact multi-token search filtering tests
-    let fOrg = filterEntries(sample, query: "org")
-    expect(fOrg.count == 1 && fOrg[0].alias == "work-org-aws", "substring 'org' must not false-match personal-bitwarden/gmail")
-    let fMulti = filterEntries(sample, query: "work git")
-    expect(fMulti.count == 1 && fMulti[0].alias == "work-github", "multi-token 'work git' matches work-github")
-    let fCjk = filterEntries(sample, query: "密码库")
+    // 3. Exact multi-token search filtering tests (any order, shorter-alias tiebreak, full-width space, CJK)
+    let sampleSearch = [
+        OTPEntry(alias: "work-github", issuer: "GitHub", account: "alice-work", note: "Engineering GitHub", tags: ["Work"], domains: ["github.com"]),
+        OTPEntry(alias: "work-org-github-root", issuer: "GitHub", account: "org-admin", note: "Org Root GitHub", tags: ["Work-Org"], domains: ["github.com"]),
+        OTPEntry(alias: "work-org-aws", issuer: "AWS", account: "prod-root", note: "Production root", tags: ["Work-Org"], domains: ["signin.aws.amazon.com"]),
+        OTPEntry(alias: "personal-bitwarden", issuer: "Bitwarden", account: "alice@gmail.com", note: "个人密码库", tags: ["Personal"], domains: ["vault.bitwarden.com"]),
+    ]
+    let fOrg = filterEntries(sampleSearch, query: "org")
+    expect(fOrg.count == 2 && fOrg.allSatisfy { $0.alias.contains("org") }, "substring 'org' matches only Work-Org entries, never personal-bitwarden/gmail")
+    let fMultiRev = filterEntries(sampleSearch, query: "git work")
+    expect(fMultiRev.count == 2 && fMultiRev[0].alias == "work-github", "reversed multi-keyword 'git work' ranks shorter 'work-github' first")
+    let fMulti3 = filterEntries(sampleSearch, query: "org git root")
+    expect(fMulti3.count == 1 && fMulti3[0].alias == "work-org-github-root", "3-token query 'org git root' narrows to exact match")
+    let fFullWidth = filterEntries(sampleSearch, query: "git\u{3000}work")
+    expect(fFullWidth.count == 2 && fFullWidth[0].alias == "work-github", "full-width CJK space splits multi-keyword query")
+    let fNoMatch = filterEntries(sampleSearch, query: "git aws")
+    expect(fNoMatch.isEmpty, "mutually exclusive tokens 'git aws' return 0 results")
+    let fCjk = filterEntries(sampleSearch, query: "密码库")
     expect(fCjk.count == 1 && fCjk[0].alias == "personal-bitwarden", "CJK note search matches personal-bitwarden")
-    let fEmpty = filterEntries(sample, query: "   ")
-    expect(fEmpty.count == sample.count, "empty query returns all entries")
+    let fEmpty = filterEntries(sampleSearch, query: "   ")
+    expect(fEmpty.count == sampleSearch.count, "empty query returns all entries")
 
-    print("SWIFT_SELF_TEST_OK (15 assertions passed)")
+    // 4. Auto-paste empty text field detection tests
+    expect(isEmptyEditableTextField(role: "AXTextField", subrole: nil, value: "", placeholder: "6-digit code", isEditable: true, isEnabled: true), "empty editable AXTextField allows auto-paste")
+    expect(isEmptyEditableTextField(role: "AXTextField", subrole: "AXSecureTextField", value: "   ", placeholder: nil, isEditable: true, isEnabled: true), "whitespace-only AXSecureTextField allows auto-paste")
+    expect(isEmptyEditableTextField(role: "AXTextField", subrole: nil, value: "Enter OTP", placeholder: "Enter OTP", isEditable: true, isEnabled: true), "placeholder-mirrored AXTextField allows auto-paste")
+    expect(!isEmptyEditableTextField(role: "AXTextField", subrole: nil, value: "123456", placeholder: nil, isEditable: true, isEnabled: true), "non-empty AXTextField refuses auto-paste")
+    expect(!isEmptyEditableTextField(role: "AXTextField", subrole: nil, value: "", placeholder: nil, isEditable: false, isEnabled: true), "read-only AXTextField refuses auto-paste")
+    expect(!isEmptyEditableTextField(role: "AXTextField", subrole: nil, value: "", placeholder: nil, isEditable: true, isEnabled: false), "disabled AXTextField refuses auto-paste")
+    expect(!isEmptyEditableTextField(role: "AXTextArea", subrole: nil, value: "", placeholder: nil, isEditable: true, isEnabled: true), "multi-line AXTextArea refuses auto-paste (safe in chat/editors)")
+    expect(!isEmptyEditableTextField(role: "AXButton", subrole: nil, value: "", placeholder: nil, isEditable: true, isEnabled: true), "non-text AXButton refuses auto-paste")
+    expect(!isEmptyEditableTextField(role: "AXTextField", subrole: "AXSecureTextField", value: nil, placeholder: nil, isEditable: true, isEnabled: true, numberOfCharacters: 6), "hidden-value AXSecureTextField with 6 chars refuses auto-paste")
+    expect(isEmptyEditableTextField(role: "AXTextField", subrole: "AXSecureTextField", value: nil, placeholder: nil, isEditable: true, isEnabled: true, numberOfCharacters: 0), "empty AXSecureTextField with 0 chars allows auto-paste")
+    expect(isContainerAXRole("AXWindow") && isContainerAXRole("AXWebArea") && isContainerAXRole(nil), "container roles trigger browser AX activation")
+    expect(!isContainerAXRole("AXTextField") && !isContainerAXRole("AXSearchField"), "text field roles are leaf inputs")
+
+    print("SWIFT_SELF_TEST_OK (30 assertions passed)")
     exit(0)
 }
 
@@ -1019,7 +1331,7 @@ if !pickOnce {
 
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
-    globalPalette = PaletteController(cliPath: execArg, pickOnceMode: false)
+    globalPalette = PaletteController(cliPath: execArg, pickOnceMode: false, autoPasteEnabled: autoPasteEnabled)
 
     var eventType = EventTypeSpec(
         eventClass: OSType(kEventClassKeyboard),
@@ -1054,12 +1366,14 @@ if !pickOnce {
         exit(1)
     }
 
-    fputs("touch-otp-hotkey: listening on \(spec.raw) (native search palette)\n", stderr)
+    writeRuntimeState(autoPasteEnabled: autoPasteEnabled)
+    let axState = AXIsProcessTrusted() ? "trusted" : "untrusted"
+    fputs("touch-otp-hotkey: listening on \(spec.raw) (native search palette, accessibility=\(axState))\n", stderr)
     app.run()
 } else {
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
-    globalPalette = PaletteController(cliPath: execArg, pickOnceMode: true)
+    globalPalette = PaletteController(cliPath: execArg, pickOnceMode: true, autoPasteEnabled: autoPasteEnabled)
     DispatchQueue.main.async {
         globalPalette?.show()
     }

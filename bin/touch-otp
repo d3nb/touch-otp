@@ -18,7 +18,7 @@ umask 077
 
 export PATH="${PATH}:/opt/homebrew/bin:/usr/local/bin:${HOME}/.local/bin"
 
-VERSION="0.1.0"
+VERSION="0.2.0"
 CONFIG_DIR="${TOUCH_OTP_DIR:-${HOME}/.config/touch-otp}"
 KEY_FILE="${CONFIG_DIR}/se.key"
 VAULT_FILE="${CONFIG_DIR}/vault.json.age"
@@ -32,7 +32,7 @@ cleanup() {
   if [[ ${#TMP_FILES[@]} -gt 0 ]]; then
     for f in "${TMP_FILES[@]}"; do
       if [[ -n "$f" && -e "$f" ]]; then
-        rm -f "$f"
+        rm -rf "$f"
       fi
     done
   fi
@@ -255,9 +255,12 @@ Commands:
       --no-copy                  Print code without copying to clipboard
   gui-pick                       macOS native picker dialog (all entries)
   hotkey [action]                Manage native macOS global hotkey daemon (no Accessibility needed)
-      install [--key <combo>]    Compile & load LaunchAgent (default: ctrl+opt+o, e.g. cmd+shift+f12)
-      status                     Show current hotkey combo and LaunchAgent status (default)
-      uninstall                  Stop and remove global hotkey LaunchAgent & binary
+      install [--key <combo>] [--no-auto-paste]
+                                 Compile TouchOTP.app & load LaunchAgent (default: ctrl+opt+o)
+      status                     Show current hotkey combo, auto-paste & LaunchAgent status (default)
+      setup-auto-paste           Open macOS Accessibility Settings & reveal TouchOTP.app for auto-paste
+      restart                    Restart hotkey LaunchAgent without recompiling (preserves permissions)
+      uninstall                  Stop and remove global hotkey LaunchAgent & TouchOTP.app
   get <alias> [options]          Generate OTP code via Touch ID (outputs only code by default)
       -w, --wait                 Wait for next time window if remaining seconds < threshold
       --min-remaining <sec>      Wait threshold in seconds when --wait is set (default: 5)
@@ -937,6 +940,8 @@ for c in data.get("candidates", []):
     tag_col = tag_ansi(primary_tag)
     issuer_col = f"\033[38;5;250m{pad(issuer, 18)}\033[0m"
     sub_parts = []
+    if len(tags) > 1:
+        sub_parts.append(" ".join(f"[{t}]" for t in tags[1:]))
     if note:
         sub_parts.append(note)
     if account and account not in note:
@@ -954,12 +959,12 @@ for c in data.get("candidates", []):
 
     local rec_ctx
     rec_ctx="$(printf '%s\n' "$suggest_json" | jq -r '.context // ""')"
-    local header_text="↑↓ 选择  ·  ⏎ Touch ID 取码复制  ·  Esc 取消"
+    local header_text="空格多词搜索（如 git work）  ·  ↑↓ 选择  ·  ⏎ Touch ID 取码复制  ·  Esc 取消"
     if [[ -n "$rec_ctx" ]]; then
       local rec_alias
       rec_alias="$(printf '%s\n' "$suggest_json" | jq -r '.recommended // ""')"
       if [[ -n "$rec_alias" ]]; then
-        header_text="★ 推荐: ${rec_alias}  ·  ↑↓ 选择  ·  ⏎ Touch ID 取码复制  ·  Esc 取消"
+        header_text="★ 推荐: ${rec_alias}  ·  空格多词搜索  ·  ↑↓ 选择  ·  ⏎ Touch ID 取码复制"
       fi
     fi
 
@@ -1023,6 +1028,7 @@ PY
       preview_pos="down:9:wrap:border-rounded"
     fi
 
+    query="${query//　/ }"
     selected_line="$(printf '%s\n' "$rendered_lines" | \
       TOUCH_OTP_INDEX_PATH="$INDEX_FILE" \
       TOUCH_OTP_ALLOWED_TAGS="$allowed_tags_json" \
@@ -1094,7 +1100,10 @@ cmd_gui_pick() {
   [[ -f "$INDEX_FILE" ]] || die "index not found ($INDEX_FILE); run 'touch-otp reindex' first"
 
   # Prefer the native Swift Spotlight-style floating search palette when installed.
-  local native_picker="${CONFIG_DIR}/touch-otp-hotkey"
+  local native_picker="${CONFIG_DIR}/TouchOTP.app/Contents/MacOS/touch-otp-hotkey"
+  if [[ ! -x "$native_picker" ]]; then
+    native_picker="${CONFIG_DIR}/touch-otp-hotkey"
+  fi
   if [[ -x "$native_picker" && "${TOUCH_OTP_FORCE_APPLESCRIPT:-0}" != "1" ]]; then
     local cli_exec
     cli_exec="$(command -v touch-otp 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
@@ -1177,7 +1186,10 @@ cmd_hotkey() {
   fi
 
   local label="io.github.d3nb.touch-otp.hotkey"
-  local bin_path="${CONFIG_DIR}/touch-otp-hotkey"
+  local app_bundle="${CONFIG_DIR}/TouchOTP.app"
+  local bin_path="${app_bundle}/Contents/MacOS/touch-otp-hotkey"
+  local legacy_bin_path="${CONFIG_DIR}/touch-otp-hotkey"
+  local state_path="${CONFIG_DIR}/hotkey-state.json"
   local log_path="${CONFIG_DIR}/hotkey.log"
   local plist_dir="${HOME}/Library/LaunchAgents"
   local plist_path="${plist_dir}/${label}.plist"
@@ -1186,7 +1198,8 @@ cmd_hotkey() {
 
   case "$action" in
     status)
-      local key_combo="(not configured)" pid_line="(not running)"
+      local key_combo="(not configured)" pid_line="(not running)" live_pid=""
+      local auto_paste_flag="enabled" auto_paste_status="copy-only"
       if [[ -f "$plist_path" ]]; then
         key_combo="$(python3 - "$plist_path" <<'PY'
 import plistlib, sys
@@ -1199,25 +1212,65 @@ if "--key" in args:
         print(args[i + 1])
 PY
 )"
+        if python3 - "$plist_path" <<'PY'
+import plistlib, sys
+with open(sys.argv[1], "rb") as f:
+    d = plistlib.load(f)
+sys.exit(0 if "--no-auto-paste" in d.get("ProgramArguments", []) else 1)
+PY
+        then
+          auto_paste_flag="disabled"
+        fi
       fi
       if launchctl print "gui/${uid}/${label}" >/dev/null 2>&1; then
-        local live_pid
         live_pid="$(launchctl print "gui/${uid}/${label}" 2>/dev/null | awk '/pid =/{print $3; exit}')"
         pid_line="running (pid ${live_pid:-active})"
       fi
+      if [[ "$auto_paste_flag" == "disabled" ]]; then
+        auto_paste_status="disabled (--no-auto-paste)"
+      else
+        local daemon_ax=""
+        if [[ -n "$live_pid" && -f "$state_path" ]]; then
+          daemon_ax="$(python3 - "$state_path" "$live_pid" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as f:
+        d = json.load(f)
+    if str(d.get("pid", "")) == sys.argv[2]:
+        print("GRANTED" if d.get("accessibility_trusted") else "NOT_GRANTED")
+except Exception:
+    pass
+PY
+)"
+        fi
+        if [[ "$daemon_ax" == "GRANTED" ]]; then
+          auto_paste_status="enabled (Accessibility granted; auto-pastes into empty text fields)"
+        elif [[ "$daemon_ax" == "NOT_GRANTED" ]]; then
+          auto_paste_status="copy-only (optional: run 'touch-otp hotkey setup-auto-paste' to enable)"
+        elif [[ -x "$bin_path" ]]; then
+          if [[ "$("$bin_path" --check-accessibility 2>/dev/null || true)" == "GRANTED" ]]; then
+            auto_paste_status="enabled (Accessibility granted; auto-pastes into empty text fields)"
+          else
+            auto_paste_status="copy-only (optional: run 'touch-otp hotkey setup-auto-paste' to enable)"
+          fi
+        fi
+      fi
       printf 'Hotkey label : %s\n' "$label"
       printf 'Key combo    : %s\n' "${key_combo:-"(not configured)"}"
-      printf 'Binary       : %s (%s)\n' "$bin_path" "$([[ -x "$bin_path" ]] && echo present || echo missing)"
+      printf 'Auto-paste   : %s\n' "$auto_paste_status"
+      printf 'App bundle   : %s (%s)\n' "$app_bundle" "$([[ -x "$bin_path" ]] && echo present || echo missing)"
       printf 'LaunchAgent  : %s (%s)\n' "$plist_path" "$([[ -f "$plist_path" ]] && echo present || echo missing)"
       printf 'Service      : %s\n' "$pid_line"
       ;;
     install)
-      local key_combo="ctrl+opt+o"
+      local key_combo="ctrl+opt+o" no_auto_paste=0
       while [[ $# -gt 0 ]]; do
         case "$1" in
           --key)
             [[ $# -ge 2 ]] || die "--key requires a value (e.g. cmd+shift+f12)"
             key_combo="$2"; shift 2 ;;
+          --no-auto-paste)
+            no_auto_paste=1; shift ;;
           *)
             die "unknown option for hotkey install: $1" ;;
         esac
@@ -1237,22 +1290,60 @@ PY
       mkdir -p "$CONFIG_DIR" "$plist_dir"
       chmod 700 "$CONFIG_DIR"
 
-      info "compiling native macOS hotkey helper..."
-      local tmp_bin="${bin_path}.tmp.$$"
-      TMP_FILES+=("$tmp_bin")
-      swiftc -O -framework AppKit -framework Carbon "$swift_src" -o "$tmp_bin"
-      chmod 700 "$tmp_bin"
+      info "compiling native macOS TouchOTP.app hotkey helper..."
+      local tmp_app="${CONFIG_DIR}/.TouchOTP.app.tmp.$$"
+      TMP_FILES+=("$tmp_app")
+      mkdir -p "${tmp_app}/Contents/MacOS"
+      swiftc -O -framework AppKit -framework ApplicationServices -framework Carbon "$swift_src" -o "${tmp_app}/Contents/MacOS/touch-otp-hotkey"
+      chmod 755 "${tmp_app}/Contents/MacOS/touch-otp-hotkey"
 
-      # Validate key combo before replacing active binary or LaunchAgent
-      "$tmp_bin" --key "$key_combo" --check >/dev/null
-      mv -f "$tmp_bin" "$bin_path"
-
-      python3 - "$plist_path" "$label" "$bin_path" "$key_combo" "$cli_exec" "$log_path" <<'PY'
+      python3 - "${tmp_app}/Contents/Info.plist" "$label" "$VERSION" <<'PY'
 import plistlib, sys
-plist_path, label, bin_path, key_combo, cli_exec, log_path = sys.argv[1:7]
+plist_path, label, version = sys.argv[1:4]
+info_plist = {
+    "CFBundleDevelopmentRegion": "en",
+    "CFBundleDisplayName": "TouchOTP",
+    "CFBundleExecutable": "touch-otp-hotkey",
+    "CFBundleIdentifier": label,
+    "CFBundleInfoDictionaryVersion": "6.0",
+    "CFBundleName": "TouchOTP",
+    "CFBundlePackageType": "APPL",
+    "CFBundleShortVersionString": version,
+    "CFBundleVersion": version,
+    "LSBackgroundOnly": False,
+    "LSUIElement": True,
+    "NSHighResolutionCapable": True,
+}
+with open(plist_path, "wb") as f:
+    plistlib.dump(info_plist, f)
+PY
+
+      if command -v codesign >/dev/null 2>&1; then
+        codesign --force --deep --sign - --identifier "$label" "$tmp_app" >/dev/null 2>&1 || true
+      fi
+
+      # Validate key combo before replacing active bundle or LaunchAgent
+      "${tmp_app}/Contents/MacOS/touch-otp-hotkey" --key "$key_combo" --check >/dev/null
+
+      launchctl bootout "gui/${uid}/${label}" >/dev/null 2>&1 || true
+      local tries=0
+      while launchctl print "gui/${uid}/${label}" >/dev/null 2>&1 && [[ "$tries" -lt 20 ]]; do
+        sleep 0.1
+        tries=$((tries + 1))
+      done
+
+      rm -rf "$app_bundle" "$legacy_bin_path"
+      mv -f "$tmp_app" "$app_bundle"
+
+      python3 - "$plist_path" "$label" "$bin_path" "$key_combo" "$cli_exec" "$log_path" "$no_auto_paste" <<'PY'
+import plistlib, sys
+plist_path, label, bin_path, key_combo, cli_exec, log_path, no_auto_paste = sys.argv[1:8]
+prog_args = [bin_path, "--key", key_combo, "--exec", cli_exec]
+if no_auto_paste == "1":
+    prog_args.append("--no-auto-paste")
 data = {
     "Label": label,
-    "ProgramArguments": [bin_path, "--key", key_combo, "--exec", cli_exec],
+    "ProgramArguments": prog_args,
     "RunAtLoad": True,
     "KeepAlive": True,
     "LimitLoadToSessionType": "Aqua",
@@ -1264,15 +1355,9 @@ with open(plist_path, "wb") as f:
 PY
       chmod 644 "$plist_path"
 
-      launchctl bootout "gui/${uid}/${label}" >/dev/null 2>&1 || true
-      local tries=0
-      while launchctl print "gui/${uid}/${label}" >/dev/null 2>&1 && [[ "$tries" -lt 20 ]]; do
-        sleep 0.1
-        tries=$((tries + 1))
-      done
       sleep 0.2
       launchctl bootstrap "gui/${uid}" "$plist_path"
-      sleep 0.3
+      sleep 0.4
 
       if launchctl print "gui/${uid}/${label}" >/dev/null 2>&1; then
         local live_pid
@@ -1282,13 +1367,37 @@ PY
         die "LaunchAgent failed to start; inspect ${log_path}"
       fi
       ;;
+    setup-auto-paste)
+      [[ "$(uname -s)" == "Darwin" ]] || die "hotkey daemon is only supported on macOS"
+      [[ -d "$app_bundle" && -x "$bin_path" ]] || die "TouchOTP.app is not installed yet; run 'touch-otp hotkey install --key cmd+shift+f12' first"
+      open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+      open -R "$app_bundle"
+      printf 'Opened macOS Accessibility Settings and revealed:\n  %s\n\n' "$app_bundle"
+      printf 'Steps to enable auto-paste into empty text inputs:\n'
+      printf '  1. Drag TouchOTP.app from Finder into the Accessibility list (or click + and select it).\n'
+      printf '  2. Ensure its toggle switch is ON (remove any stale old touch-otp-hotkey entry if present).\n'
+      printf '  3. Run: touch-otp hotkey restart\n'
+      ;;
+    restart)
+      [[ "$(uname -s)" == "Darwin" ]] || die "hotkey daemon is only supported on macOS"
+      require_cmd launchctl
+      [[ -f "$plist_path" ]] || die "LaunchAgent not installed; run 'touch-otp hotkey install' first"
+      if launchctl print "gui/${uid}/${label}" >/dev/null 2>&1; then
+        launchctl kickstart -k "gui/${uid}/${label}"
+      else
+        launchctl bootstrap "gui/${uid}" "$plist_path"
+      fi
+      sleep 0.5
+      cmd_hotkey status
+      ;;
     uninstall)
       launchctl bootout "gui/${uid}/${label}" >/dev/null 2>&1 || true
-      rm -f "$plist_path" "$bin_path" "$log_path"
+      rm -rf "$app_bundle"
+      rm -f "$plist_path" "$legacy_bin_path" "$state_path" "$log_path"
       info "global hotkey LaunchAgent stopped and removed"
       ;;
     *)
-      die "unknown hotkey action: $action (use: install, status, uninstall)"
+      die "unknown hotkey action: $action (use: install, status, setup-auto-paste, restart, uninstall)"
       ;;
   esac
 }

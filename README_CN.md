@@ -4,10 +4,11 @@
 
 **面向人类与 AI Agent 的 macOS Touch ID（Apple Secure Enclave）硬件级 TOTP 命令行工具。**
 
-`touch-otp` 将成熟的开源基础组件（`age`、`age-plugin-se`、`oathtool`、`fzf` 与 macOS 快捷指令）组合成一个零框架依赖的单文件本地 TOTP 工具，核心解决两个问题：
+`touch-otp` 将成熟的开源基础组件（`age`、`age-plugin-se`、`oathtool`、`fzf` 与原生 Swift 悬浮搜索面板）组合成一个零框架依赖的本地 TOTP 工具，核心解决三个问题：
 
 1. **每次取码强制硬件 Touch ID**：所有 TOTP 种子使用 Apple Silicon Secure Enclave 硬件密钥（`age-plugin-se`）加密存储。任何后台脚本或 AI Agent 都无法静默窃取种子，每一次生成 6 位动态码都必须经过你的指纹（或系统密码）物理确认。
-2. **一份全量本地库，严格区分“本人”与“Agent”权限**：你可以把所有账号（`Personal`、`Work`、`Work-Org` 等）都放进本地加密库，供自己终端 `otp` 模糊搜索或全局快捷键一键调用；而 AI Agent 调用（`--agent` 或任何非 TTY 子进程）默认受 `~/.config/touch-otp/policy.json` **白名单策略**强约束（默认全拒绝 `[]`），白名单外的账号既不可见也不可取码。
+2. **全局一键呼出、多词搜索与安全自动填入**：在任意浏览器或应用中按全局快捷键（如 `Cmd+Shift+F12`），即刻弹出 Spotlight 风格悬浮搜索面板，支持**当前网页 URL 自动推荐**、**空格多关键词搜索**（如 `git work`），并可选开启**空输入框自动填入**——光标已在空白单行 OTP 输入框内时，Touch ID 前后双重校验后自动 `Cmd+V` 填入（同时避开多行编辑器与聊天框，并保留剪贴板备份）。
+3. **一份全量本地库，严格区分“本人”与“Agent”权限**：你可以把所有账号（`Personal`、`Work`、`Work-Org` 等）都放进本地加密库，供自己终端 `otp` 多词模糊搜索或全局快捷键一键调用；而 AI Agent 调用（`--agent` 或任何非 TTY 子进程）默认受 `~/.config/touch-otp/policy.json` **白名单策略**强约束（默认全拒绝 `[]`），白名单外的账号既不可见也不可取码。
 
 ---
 
@@ -18,7 +19,7 @@
 | `/usr/bin/security`（`login.keychain`） | 否（解锁后后台可静默读取） | 否 | 部分 | 需自行封装 |
 | 明文文件 / 环境变量脚本 | 否 | 否 | 否 | 需自行封装 |
 | 纯手机认证器 App | 需掏手机解锁并手动抄录 | 不适用 | 是 | 较慢 |
-| **`touch-otp`（`age-plugin-se`）** | **是（Secure Enclave 硬件强制）** | **是（默认全拒绝 + Tag 白名单）** | **是（stdin 传参 + `umask 077`）** | **是（`fzf` + macOS 快捷指令）** |
+| **`touch-otp`（`age-plugin-se`）** | **是（Secure Enclave 硬件强制）** | **是（默认全拒绝 + Tag 白名单）** | **是（stdin 传参 + `umask 077`）** | **是（原生面板 + 空框自动填入 + `fzf`）** |
 
 ---
 
@@ -52,7 +53,7 @@ flowchart LR
 请帮我从 https://github.com/d3nb/touch-otp 安装 touch-otp 到 ~/Tools/touch-otp：
 1. 克隆仓库并执行 `./install.sh --with-deps --with-skill`。
 2. 如 `~/.zshrc` 中尚无 `alias otp='touch-otp pick'`，帮我补上。
-3. 询问我偏好的全局快捷键（例如 `ctrl+opt+o` 或 `cmd+shift+f12`），然后执行 `touch-otp hotkey install --key <所选快捷键>`。
+3. 询问我偏好的全局快捷键（例如 `ctrl+opt+o` 或 `cmd+shift+f12`），然后执行 `touch-otp hotkey install --key <所选快捷键>`（如希望浏览器空输入框自动填入，再引导我执行 `touch-otp hotkey setup-auto-paste`）。
 4. 运行 `touch-otp status` 核验依赖，然后给出命令引导我自己在终端执行 `touch-otp init` 并导入 Ente Auth 导出文件。
 安全边界：严禁读取我的明文导出文件或任何 TOTP 种子，未经我明确确认不得放宽 `agent_allowed_tags` 白名单。
 ```
@@ -109,18 +110,21 @@ touch-otp add work-github
 alias otp='touch-otp pick'
 ```
 
-在终端直接敲 `otp`（或 `otp github`）：工具会自动识别当前活跃浏览器页面 URL / 当前仓库 Git Remote，将最匹配的条目带 `★` 置顶推荐，回车按 Touch ID 后直接把 6 位验证码写入剪贴板（`pbcopy`）。
+在终端直接敲 `otp`（或 `otp git work`）：TUI 与悬浮搜索面板均支持**空格分隔的多关键词乱序精确过滤**（例如 `git work`、`org aws`、`bit 密码库`，同时检索别名、全部标签、平台、账号、域名与备注）；工具会自动识别当前活跃浏览器页面 URL / 当前仓库 Git Remote，将最匹配的条目带 `★` 置顶推荐，回车按 Touch ID 后直接把 6 位验证码写入剪贴板（`pbcopy`）。
 
-### 2. 原生全系统全局快捷键（`touch-otp hotkey`）
+### 2. 原生全系统全局快捷键与悬浮搜索面板（`touch-otp hotkey`）
 
-一条命令编译并注册极轻量（~85 KB）的 macOS 原生 `Carbon.RegisterEventHotKey` 用户级 `LaunchAgent`，**不需要任何第三方常驻软件，也无需授予「辅助功能 / 输入监控」权限**，在浏览器、访达、终端及 Electron 应用（VS Code / Cursor / Antigravity / 钉钉等）中 100% 生效：
+一条命令编译并注册极轻量的 macOS 原生 `Carbon.RegisterEventHotKey` + Spotlight 风格悬浮搜索面板用户级 `LaunchAgent`，**不需要任何第三方常驻软件**；默认复制模式下**无需授予「辅助功能 / 输入监控」权限**，在浏览器、访达、终端及 Electron 应用（VS Code / Cursor / Antigravity / 钉钉等）中 100% 生效：
 
 ```bash
 touch-otp hotkey install --key cmd+shift+f12   # 也可换成 --key ctrl+opt+o
 touch-otp hotkey status
 ```
 
-按下快捷键后，`gui-pick` 会自动检测当前最前面浏览器标签页 URL（支持 Chrome / Arc / Safari / Brave / Edge / Chromium），默认高亮推荐匹配项，确认后弹出 Touch ID，自动复制验证码并弹出剩余有效秒数通知。随时可通过 `touch-otp hotkey uninstall` 一键卸载。
+按下快捷键后，悬浮面板会自动检测当前最前面浏览器标签页 URL（支持 Chrome / Arc / Safari / Brave / Edge / Chromium），默认高亮推荐匹配项，支持**空格多词实时过滤**，确认后弹出 Touch ID，自动复制验证码并弹出剩余有效秒数通知。
+
+- **可选：空输入框自动填入（免再按 `Cmd+V`）**：执行 `touch-otp hotkey setup-auto-paste` 会一键打开「系统设置 → 隐私与安全性 → 辅助功能」并在访达中定位 `~/.config/touch-otp/TouchOTP.app`；把 `TouchOTP.app` 拖进辅助功能列表并打开开关后执行 `touch-otp hotkey restart` 即可生效。开启后，面板会在呼出前检测原焦点是否位于**空白且可编辑的单行文本输入框**（`AXTextField` / 密码框，避开多行编辑器与聊天框 `AXTextArea`），Touch ID 通过后二次核验原窗口与焦点仍为空输入框再自动执行 `Cmd+V` 填入（同时保留剪贴板备份）。未授权或安装时传入 `--no-auto-paste` 则无感退化为纯复制模式，绝不弹窗打扰。（注：升级重新编译 `TouchOTP.app` 后需在辅助功能里重新添加/勾选一次。）
+- 随时可通过 `touch-otp hotkey uninstall` 一键卸载。
 
 > 如偏好使用 macOS 快捷指令，也可在快捷指令中新建单条 **运行 Shell 脚本**（`/bin/zsh`）动作执行 `"$HOME/.local/bin/touch-otp" gui-pick`。
 

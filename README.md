@@ -4,10 +4,11 @@
 
 **Apple Silicon Secure Enclave (Touch ID) gated TOTP CLI for both humans and AI Agents.**
 
-`touch-otp` combines battle-tested open-source building blocks (`age`, `age-plugin-se`, `oathtool`, `fzf`, and macOS Shortcuts) into a single-file local TOTP vault with two core guarantees:
+`touch-otp` combines battle-tested open-source building blocks (`age`, `age-plugin-se`, `oathtool`, `fzf`, and a native Swift macOS floating palette) into a single-file local TOTP vault with three core guarantees:
 
 1. **Hardware Touch ID on every code**: TOTP seeds are encrypted at rest with an Apple Silicon Secure Enclave key (`age-plugin-se`). Neither scripts nor AI Agents can silently read seeds in the background—every OTP retrieval requires your finger on Touch ID (or macOS passcode).
-2. **One local vault, strict human vs. Agent isolation**: Keep **all** your accounts (`Personal`, `Work`, `Work-Org`, etc.) in one local encrypted vault for instant human access (`otp` terminal fuzzy picker or a global macOS Shortcut), while AI Agents are restricted by a **default-deny Tag allowlist** (`~/.config/touch-otp/policy.json`) enforced automatically on every non-TTY / `--agent` invocation.
+2. **One-hotkey search & safe auto-paste**: Press your global hotkey (e.g. `Cmd+Shift+F12`) from any browser or app for a native Spotlight-style palette with **space-separated multi-keyword search** (e.g. `git work`), current-tab URL auto-recommendation, and **optional safe auto-paste** that fills the 6-digit code directly when your cursor is already inside an empty single-line input box (re-verified before and after Touch ID, never pasting into multi-line editors or chat boxes).
+3. **One local vault, strict human vs. Agent isolation**: Keep **all** your accounts (`Personal`, `Work`, `Work-Org`, etc.) in one local encrypted vault for instant human access (`otp` terminal fuzzy picker or global hotkey), while AI Agents are restricted by a **default-deny Tag allowlist** (`~/.config/touch-otp/policy.json`) enforced automatically on every non-TTY / `--agent` invocation.
 
 ---
 
@@ -18,7 +19,7 @@
 | `/usr/bin/security` (`login.keychain`) | No (silent background reads once unlocked) | No | Partial | Manual |
 | Plaintext / env-var TOTP scripts | No | No | No | Manual |
 | Phone-only authenticator apps | Manual phone unlock + re-type | N/A | Yes | Slow |
-| **`touch-otp` (`age-plugin-se`)** | **Yes (Secure Enclave enforced)** | **Yes (default-deny allowlist)** | **Yes (stdin-only, `umask 077`)** | **Yes (`fzf` + macOS Shortcuts)** |
+| **`touch-otp` (`age-plugin-se`)** | **Yes (Secure Enclave enforced)** | **Yes (default-deny allowlist)** | **Yes (stdin-only, `umask 077`)** | **Yes (native palette + safe auto-paste + `fzf`)** |
 
 ---
 
@@ -52,7 +53,7 @@ Using Antigravity, Claude Code, Codex, or Cursor? Paste this single prompt into 
 Install touch-otp from https://github.com/d3nb/touch-otp into ~/Tools/touch-otp:
 1. Clone the repo and run `./install.sh --with-deps --with-skill`.
 2. Add `alias otp='touch-otp pick'` to `~/.zshrc` if not already present.
-3. Ask me which global hotkey I prefer (e.g. `ctrl+opt+o` or `cmd+shift+f12`), then run `touch-otp hotkey install --key <chosen>`.
+3. Ask me which global hotkey I prefer (e.g. `ctrl+opt+o` or `cmd+shift+f12`), then run `touch-otp hotkey install --key <chosen>` (and offer `touch-otp hotkey setup-auto-paste` if I want auto-paste into empty browser OTP inputs).
 4. Run `touch-otp status` to verify dependencies, and guide me to run `touch-otp init` and import my Ente Auth export in my own terminal.
 Security boundary: never read my plaintext TOTP export or raw seeds, and never modify `agent_allowed_tags` without my explicit confirmation.
 ```
@@ -109,19 +110,22 @@ Add an alias to `~/.zshrc`:
 alias otp='touch-otp pick'
 ```
 
-Run `otp` (or `otp github`). `touch-otp` detects the active browser URL / current Git remote to rank the best match at the top with a `★` marker, prompts Touch ID once you press Enter, and copies the 6-digit code straight to your clipboard (`pbcopy`).
+Run `otp` (or `otp git work`). Both the TUI (`otp`) and the floating GUI palette support **space-separated multi-keyword exact filtering in any order** (e.g. `git work`, `org aws`, `bit 密码库`) across alias, tags, issuer, account, domains, and notes. `touch-otp` detects the active browser URL / current Git remote to rank the best match at the top with a `★` marker, prompts Touch ID once you press Enter, and copies the 6-digit code straight to your clipboard (`pbcopy`).
 
-### 2. Native Global Hotkey (`touch-otp hotkey`)
+### 2. Native Global Hotkey & Floating Search Palette (`touch-otp hotkey`)
 
-Trigger the native macOS picker from **any** app (including Electron apps like VS Code, Cursor, Antigravity, Chrome, and Terminal) with zero third-party launcher apps and **zero** Accessibility / Input Monitoring permissions:
+Trigger a Spotlight/Raycast-style frosted-glass floating search palette from **any** app (including Electron apps like VS Code, Cursor, Antigravity, Chrome, and Terminal) with zero third-party launcher apps and **zero** Accessibility / Input Monitoring permissions required for copy-only mode:
 
 ```bash
-# Compiles a tiny (~85 KB) native Swift Carbon hotkey LaunchAgent
+# Compiles a native Swift Carbon hotkey + floating search palette LaunchAgent
 touch-otp hotkey install --key cmd+shift+f12   # or: --key ctrl+opt+o
 touch-otp hotkey status
 ```
 
-When triggered, `touch-otp gui-pick` inspects your frontmost browser tab URL (Chrome / Arc / Safari / Brave / Edge / Chromium), pre-selects the top matching entry, prompts Touch ID, copies the 6-digit OTP to the clipboard, and shows a brief macOS notification with remaining seconds. To remove it anytime, run `touch-otp hotkey uninstall`.
+When triggered, the floating palette inspects your frontmost browser tab URL (Chrome / Arc / Safari / Brave / Edge / Chromium), pre-selects the top matching entry, lets you narrow with **space-separated multi-keyword search** (e.g. `git work`), prompts Touch ID, copies the 6-digit OTP to the clipboard, and shows a brief macOS notification with remaining seconds.
+
+- **Optional Auto-Paste into Empty Inputs**: Run `touch-otp hotkey setup-auto-paste` to open **System Settings → Privacy & Security → Accessibility** and reveal `~/.config/touch-otp/TouchOTP.app` in Finder, drag `TouchOTP.app` into the Accessibility list, then run `touch-otp hotkey restart`. Once granted, `touch-otp` detects whether your cursor was in an **empty editable text field** (such as a browser OTP input box—never multi-line editors or chat `AXTextArea`), re-verifies focus after Touch ID, and automatically pastes the 6-digit code via `Cmd+V` (while still keeping it in the clipboard). Without Accessibility permission—or when installed with `--no-auto-paste`—it cleanly falls back to copy-only with zero prompts. Note that recompiling `TouchOTP.app` on upgrade requires re-adding or re-toggling it in Accessibility.
+- To remove the daemon anytime, run `touch-otp hotkey uninstall`.
 
 > Prefer macOS Shortcuts instead? You can also create a Shortcut with a single **Run Shell Script** (`/bin/zsh`) action calling `"$HOME/.local/bin/touch-otp" gui-pick`.
 

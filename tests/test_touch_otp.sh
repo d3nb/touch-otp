@@ -109,7 +109,7 @@ printf 'Running touch-otp test suite (TOUCH_OTP_DIR=%s)\n' "$TOUCH_OTP_DIR"
 # ---------------------------------------------------------------------------
 section "1. CLI basics, version, help, status & permissions"
 # ---------------------------------------------------------------------------
-assert_eq "version output" "touch-otp 0.1.0" "$("$CLI" --version)"
+assert_eq "version output" "touch-otp 0.2.0" "$("$CLI" --version)"
 assert_contains "help lists hotkey command" "hotkey [action]" "$("$CLI" --help)"
 assert_fails "unknown command exits non-zero" "$CLI" nonexistent-subcmd
 assert_contains "status reports config dir" "$TOUCH_OTP_DIR" "$("$CLI" status)"
@@ -242,24 +242,36 @@ rm -f "${TOUCH_OTP_DIR}/index.json"
 assert_eq "reindex rebuilds index.json from encrypted vault" "4" "$(jq 'length' "${TOUCH_OTP_DIR}/index.json")"
 
 # ---------------------------------------------------------------------------
-section "10. TUI (fzf --exact) search pipeline regression"
+section "10. TUI (fzf --exact) multi-keyword search pipeline regression"
 # ---------------------------------------------------------------------------
 if command -v fzf >/dev/null 2>&1; then
+  "$CLI" meta work-org-aws-work-prod-root --tags "Work-Org,Prod" >/dev/null 2>&1
   fzf_rows="$(python3 - "${TOUCH_OTP_DIR}/index.json" <<'PY'
 import json, sys
 idx = json.load(open(sys.argv[1]))
 for alias, m in sorted(idx.items()):
     tags = m.get("tags") or []
     tag_s = f"[{tags[0]}]" if tags else ""
-    parts = [p for p in [m.get("note",""), m.get("account",""), " ".join(m.get("domains") or [])] if p]
+    extra_tags = " ".join(f"[{t}]" for t in tags[1:]) if len(tags) > 1 else ""
+    parts = [p for p in [extra_tags, m.get("note",""), m.get("account",""), " ".join(m.get("domains") or [])] if p]
     display = f"  {alias:26} {tag_s:11} {m.get('issuer',''):18} {' · '.join(parts)}"
     print(f"{alias}\t{display}")
 PY
 )"
   org_hits="$(printf '%s\n' "$fzf_rows" | fzf --ansi --exact --tiebreak=begin,length,index --delimiter=$'\t' --with-nth=2 --filter="org" | cut -f1)"
   assert_eq "fzf --exact 'org' matches only Work-Org entry" "work-org-aws-work-prod-root" "$org_hits"
-  cjk_hits="$(printf '%s\n' "$fzf_rows" | fzf --ansi --exact --tiebreak=begin,length,index --delimiter=$'\t' --with-nth=2 --filter="密码库" | cut -f1)"
-  assert_eq "fzf --exact CJK note matches Personal entry" "personal-bitwarden-alice" "$cjk_hits"
+  rev_hits="$(printf '%s\n' "$fzf_rows" | fzf --ansi --exact --tiebreak=begin,length,index --delimiter=$'\t' --with-nth=2 --filter="git work" | cut -f1)"
+  assert_eq "fzf --exact reversed multi-keyword 'git work' matches work-github" "work-github" "$rev_hits"
+  fwd_hits="$(printf '%s\n' "$fzf_rows" | fzf --ansi --exact --tiebreak=begin,length,index --delimiter=$'\t' --with-nth=2 --filter="work git" | cut -f1)"
+  assert_eq "fzf --exact forward multi-keyword 'work git' matches work-github" "work-github" "$fwd_hits"
+  tag2_hits="$(printf '%s\n' "$fzf_rows" | fzf --ansi --exact --tiebreak=begin,length,index --delimiter=$'\t' --with-nth=2 --filter="prod aws" | cut -f1)"
+  assert_eq "fzf --exact secondary tag + issuer 'prod aws' matches Work-Org AWS" "work-org-aws-work-prod-root" "$tag2_hits"
+  dom_hits="$(printf '%s\n' "$fzf_rows" | fzf --ansi --exact --tiebreak=begin,length,index --delimiter=$'\t' --with-nth=2 --filter="github.com work" | cut -f1)"
+  assert_eq "fzf --exact domain + tag 'github.com work' matches work-github" "work-github" "$dom_hits"
+  zero_hits="$(printf '%s\n' "$fzf_rows" | fzf --ansi --exact --tiebreak=begin,length,index --delimiter=$'\t' --with-nth=2 --filter="git aws" | cut -f1 || true)"
+  assert_eq "fzf --exact mutually exclusive 'git aws' returns 0 hits" "" "$zero_hits"
+  cjk_hits="$(printf '%s\n' "$fzf_rows" | fzf --ansi --exact --tiebreak=begin,length,index --delimiter=$'\t' --with-nth=2 --filter="bit 密码库" | cut -f1)"
+  assert_eq "fzf --exact multi-keyword + CJK note 'bit 密码库' matches Personal entry" "personal-bitwarden-alice" "$cjk_hits"
 fi
 
 # ---------------------------------------------------------------------------
@@ -288,15 +300,17 @@ section "12. Optional bws sync token-isolation guard"
 assert_fails "sync refuses reusing daily BWS_ACCESS_TOKEN" env BWS_ACCESS_TOKEN="daily-token-123" TOUCH_OTP_ARCHIVE_BWS_TOKEN="daily-token-123" "$CLI" sync --dry-run
 
 # ---------------------------------------------------------------------------
-section "13. Swift native global hotkey & search palette unit tests"
+section "13. Swift native global hotkey, auto-paste & search palette unit tests"
 # ---------------------------------------------------------------------------
 if [[ "$(uname -s)" == "Darwin" ]] && command -v swiftc >/dev/null 2>&1; then
   HOTKEY_TEST_BIN="${TMP_DIR}/touch-otp-hotkey"
-  swiftc -O -framework AppKit -framework Carbon "${REPO_DIR}/hotkey/touch-otp-hotkey.swift" -o "$HOTKEY_TEST_BIN"
+  swiftc -O -framework AppKit -framework ApplicationServices -framework Carbon "${REPO_DIR}/hotkey/touch-otp-hotkey.swift" -o "$HOTKEY_TEST_BIN"
   assert_eq "hotkey --check validates cmd+shift+f12" "OK cmd+shift+f12 keyCode=111 modifiers=768" "$("$HOTKEY_TEST_BIN" --key cmd+shift+f12 --check)"
   assert_fails "hotkey --check rejects invalid combo" "$HOTKEY_TEST_BIN" --key invalidkey --check
+  ax_state="$("$HOTKEY_TEST_BIN" --check-accessibility)"
+  assert_eq "hotkey --check-accessibility outputs GRANTED or NOT_GRANTED" "1" "$([[ "$ax_state" == "GRANTED" || "$ax_state" == "NOT_GRANTED" ]] && echo 1 || echo 0)"
   swift_res="$("$HOTKEY_TEST_BIN" --self-test)"
-  assert_contains "Swift --self-test passes all parser/ranking/search assertions" "SWIFT_SELF_TEST_OK" "$swift_res"
+  assert_contains "Swift --self-test passes all 30 parser/ranking/search/auto-paste assertions" "SWIFT_SELF_TEST_OK" "$swift_res"
 fi
 
 # ---------------------------------------------------------------------------
