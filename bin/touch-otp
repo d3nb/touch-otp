@@ -18,7 +18,7 @@ umask 077
 
 export PATH="${PATH}:/opt/homebrew/bin:/usr/local/bin:${HOME}/.local/bin"
 
-VERSION="0.2.1"
+VERSION="0.3.0"
 CONFIG_DIR="${TOUCH_OTP_DIR:-${HOME}/.config/touch-otp}"
 KEY_FILE="${CONFIG_DIR}/se.key"
 VAULT_FILE="${CONFIG_DIR}/vault.json.age"
@@ -257,7 +257,9 @@ Commands:
   gui-pick                       macOS native picker dialog (all entries)
   hotkey [action]                Manage native macOS global hotkey daemon (no Accessibility needed)
       install [--key <combo>] [--no-auto-paste]
-                                 Compile TouchOTP.app & load LaunchAgent (default: ctrl+opt+o)
+                                 Compile TouchOTP.app & load LaunchAgent (preserves saved hotkey.json)
+      set [--key <combo>] [--auto-paste|--no-auto-paste]
+                                 Update hotkey or auto-paste live without recompiling (preserves permissions)
       status                     Show current hotkey combo, auto-paste & LaunchAgent status (default)
       setup-auto-paste           Open macOS Accessibility Settings & reveal TouchOTP.app for auto-paste
       restart                    Restart hotkey LaunchAgent without recompiling (preserves permissions)
@@ -1191,6 +1193,7 @@ cmd_hotkey() {
   local app_bundle="${CONFIG_DIR}/TouchOTP.app"
   local bin_path="${app_bundle}/Contents/MacOS/touch-otp-hotkey"
   local legacy_bin_path="${CONFIG_DIR}/touch-otp-hotkey"
+  local cfg_path="${CONFIG_DIR}/hotkey.json"
   local state_path="${CONFIG_DIR}/hotkey-state.json"
   local log_path="${CONFIG_DIR}/hotkey.log"
   local plist_dir="${HOME}/Library/LaunchAgents"
@@ -1202,7 +1205,25 @@ cmd_hotkey() {
     status)
       local key_combo="(not configured)" pid_line="(not running)" live_pid=""
       local auto_paste_flag="enabled" auto_paste_status="copy-only"
-      if [[ -f "$plist_path" ]]; then
+      if [[ -f "$cfg_path" ]]; then
+        key_combo="$(python3 - "$cfg_path" <<'PY' 2>/dev/null || true
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    d = json.load(f)
+if d.get("key"):
+    print(d["key"])
+PY
+)"
+        if python3 - "$cfg_path" <<'PY' 2>/dev/null
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    d = json.load(f)
+sys.exit(0 if d.get("auto_paste") is False else 1)
+PY
+        then
+          auto_paste_flag="disabled"
+        fi
+      elif [[ -f "$plist_path" ]]; then
         key_combo="$(python3 - "$plist_path" <<'PY'
 import plistlib, sys
 with open(sys.argv[1], "rb") as f:
@@ -1229,7 +1250,7 @@ PY
         pid_line="running (pid ${live_pid:-active})"
       fi
       if [[ "$auto_paste_flag" == "disabled" ]]; then
-        auto_paste_status="disabled (--no-auto-paste)"
+        auto_paste_status="disabled (--no-auto-paste / hotkey.json)"
       else
         local daemon_ax=""
         if [[ -n "$live_pid" && -f "$state_path" ]]; then
@@ -1260,19 +1281,147 @@ PY
       printf 'Hotkey label : %s\n' "$label"
       printf 'Key combo    : %s\n' "${key_combo:-"(not configured)"}"
       printf 'Auto-paste   : %s\n' "$auto_paste_status"
+      printf 'Config file  : %s (%s)\n' "$cfg_path" "$([[ -f "$cfg_path" ]] && echo present || echo default)"
       printf 'App bundle   : %s (%s)\n' "$app_bundle" "$([[ -x "$bin_path" ]] && echo present || echo missing)"
       printf 'LaunchAgent  : %s (%s)\n' "$plist_path" "$([[ -f "$plist_path" ]] && echo present || echo missing)"
       printf 'Service      : %s\n' "$pid_line"
       ;;
+    set)
+      local new_key="" set_ap=""
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --key)
+            [[ $# -ge 2 ]] || die "--key requires a value (e.g. cmd+shift+f12 or ctrl+opt+o)"
+            new_key="$2"; shift 2 ;;
+          --auto-paste)
+            set_ap="1"; shift ;;
+          --no-auto-paste)
+            set_ap="0"; shift ;;
+          *)
+            die "unknown option for hotkey set: $1" ;;
+        esac
+      done
+      [[ -n "$new_key" || -n "$set_ap" ]] || die "usage: touch-otp hotkey set [--key <combo>] [--auto-paste|--no-auto-paste]"
+      require_cmd python3
+
+      if [[ -n "$new_key" ]]; then
+        if [[ -x "$bin_path" ]]; then
+          "$bin_path" --key "$new_key" --check >/dev/null
+        else
+          python3 - "$new_key" <<'PY'
+import sys
+raw = sys.argv[1].strip().lower()
+parts = [p.strip() for p in raw.split("+") if p.strip()]
+mods_set = {"cmd", "command", "super", "shift", "opt", "option", "alt", "ctrl", "control"}
+keys_set = set("abcdefghijklmnopqrstuvwxyz0123456789-=[]\\;',./`") | {f"f{i}" for i in range(1, 13)} | {"space", "return", "tab", "escape"}
+mods = [p for p in parts if p in mods_set]
+keys = [p for p in parts if p not in mods_set]
+if not mods or len(keys) != 1 or keys[0] not in keys_set:
+    sys.stderr.write(f"touch-otp: error: invalid hotkey '{sys.argv[1]}' (example: cmd+shift+f12 or ctrl+opt+o)\n")
+    sys.exit(1)
+PY
+        fi
+      fi
+
+      mkdir -p "$CONFIG_DIR"
+      chmod 700 "$CONFIG_DIR"
+
+      local merged_out eff_key eff_ap
+      merged_out="$(python3 - "$cfg_path" "$plist_path" "$new_key" "$set_ap" <<'PY'
+import json, os, plistlib, sys
+cfg_path, plist_path, new_key, set_ap = sys.argv[1:5]
+cur_key = "ctrl+opt+o"
+cur_ap = True
+if os.path.exists(cfg_path):
+    try:
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        if d.get("key"):
+            cur_key = str(d["key"])
+        if isinstance(d.get("auto_paste"), bool):
+            cur_ap = d["auto_paste"]
+    except Exception:
+        pass
+elif os.path.exists(plist_path):
+    try:
+        with open(plist_path, "rb") as f:
+            pd = plistlib.load(f)
+        args = pd.get("ProgramArguments", [])
+        if "--key" in args and args.index("--key") + 1 < len(args):
+            cur_key = args[args.index("--key") + 1]
+        if "--no-auto-paste" in args:
+            cur_ap = False
+    except Exception:
+        pass
+
+if new_key:
+    cur_key = new_key.strip().lower()
+if set_ap == "1":
+    cur_ap = True
+elif set_ap == "0":
+    cur_ap = False
+
+tmp = f"{cfg_path}.tmp.{os.getpid()}"
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump({"key": cur_key, "auto_paste": cur_ap}, f, indent=2, sort_keys=True)
+    f.write("\n")
+os.chmod(tmp, 0o600)
+os.replace(tmp, cfg_path)
+print(f"{cur_key}\t{'1' if cur_ap else '0'}")
+PY
+)"
+      eff_key="$(printf '%s' "$merged_out" | cut -f1)"
+      eff_ap="$(printf '%s' "$merged_out" | cut -f2)"
+
+      # Keep LaunchAgent plist in sync without recompiling TouchOTP.app
+      if [[ -f "$plist_path" ]]; then
+        python3 - "$plist_path" "$eff_key" "$eff_ap" <<'PY'
+import plistlib, sys
+plist_path, key_combo, ap = sys.argv[1:4]
+with open(plist_path, "rb") as f:
+    d = plistlib.load(f)
+args = list(d.get("ProgramArguments", []))
+if "--key" in args:
+    i = args.index("--key")
+    if i + 1 < len(args):
+        args[i + 1] = key_combo
+else:
+    args.extend(["--key", key_combo])
+args = [a for a in args if a not in ("--no-auto-paste", "--auto-paste")]
+if ap == "0":
+    args.append("--no-auto-paste")
+d["ProgramArguments"] = args
+with open(plist_path, "wb") as f:
+    plistlib.dump(d, f)
+PY
+      fi
+
+      if [[ "$(uname -s)" == "Darwin" ]] && command -v launchctl >/dev/null 2>&1 && launchctl print "gui/${uid}/${label}" >/dev/null 2>&1; then
+        local live_pid
+        live_pid="$(launchctl print "gui/${uid}/${label}" 2>/dev/null | awk '/pid =/{print $3; exit}')"
+        if [[ -n "$live_pid" ]] && kill -HUP "$live_pid" 2>/dev/null; then
+          sleep 0.2
+          info "updated hotkey config live (pid ${live_pid}, permissions preserved): key=${eff_key}, auto_paste=$([[ "$eff_ap" == "1" ]] && echo true || echo false)"
+        else
+          launchctl kickstart -k "gui/${uid}/${label}" >/dev/null 2>&1 || true
+          sleep 0.4
+          info "updated hotkey config & restarted daemon (permissions preserved): key=${eff_key}, auto_paste=$([[ "$eff_ap" == "1" ]] && echo true || echo false)"
+        fi
+      else
+        info "saved hotkey config to ${cfg_path}: key=${eff_key}, auto_paste=$([[ "$eff_ap" == "1" ]] && echo true || echo false)"
+      fi
+      ;;
     install)
-      local key_combo="ctrl+opt+o" no_auto_paste=0
+      local key_combo="" key_set=0 no_auto_paste=""
       while [[ $# -gt 0 ]]; do
         case "$1" in
           --key)
             [[ $# -ge 2 ]] || die "--key requires a value (e.g. cmd+shift+f12)"
-            key_combo="$2"; shift 2 ;;
+            key_combo="$2"; key_set=1; shift 2 ;;
           --no-auto-paste)
-            no_auto_paste=1; shift ;;
+            no_auto_paste="1"; shift ;;
+          --auto-paste)
+            no_auto_paste="0"; shift ;;
           *)
             die "unknown option for hotkey install: $1" ;;
         esac
@@ -1281,6 +1430,33 @@ PY
       [[ "$(uname -s)" == "Darwin" ]] || die "hotkey daemon is only supported on macOS"
       command -v swiftc >/dev/null 2>&1 || die "missing swiftc; install Xcode Command Line Tools via: xcode-select --install"
       require_cmd python3 launchctl
+
+      # Preserve saved hotkey.json preferences when flags are omitted on reinstall/upgrade
+      if [[ -f "$cfg_path" ]]; then
+        if [[ "$key_set" -eq 0 ]]; then
+          key_combo="$(python3 - "$cfg_path" <<'PY' 2>/dev/null || true
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    d = json.load(f)
+if d.get("key"):
+    print(d["key"])
+PY
+)"
+        fi
+        if [[ -z "$no_auto_paste" ]]; then
+          if python3 - "$cfg_path" <<'PY' 2>/dev/null
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    d = json.load(f)
+sys.exit(0 if d.get("auto_paste") is False else 1)
+PY
+          then
+            no_auto_paste="1"
+          fi
+        fi
+      fi
+      key_combo="${key_combo:-ctrl+opt+o}"
+      no_auto_paste="${no_auto_paste:-0}"
 
       local script_real repo_root swift_src cli_exec
       script_real="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "${BASH_SOURCE[0]}")"
@@ -1336,6 +1512,17 @@ PY
 
       # Validate key combo before replacing active bundle or LaunchAgent
       "${tmp_app}/Contents/MacOS/touch-otp-hotkey" --key "$key_combo" --check >/dev/null
+
+      python3 - "$cfg_path" "$key_combo" "$no_auto_paste" <<'PY'
+import json, os, sys
+cfg_path, key_combo, no_ap = sys.argv[1:4]
+tmp = f"{cfg_path}.tmp.{os.getpid()}"
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump({"key": key_combo.strip().lower(), "auto_paste": (no_ap != "1")}, f, indent=2, sort_keys=True)
+    f.write("\n")
+os.chmod(tmp, 0o600)
+os.replace(tmp, cfg_path)
+PY
 
       launchctl bootout "gui/${uid}/${label}" >/dev/null 2>&1 || true
       local tries=0
@@ -1406,11 +1593,11 @@ PY
     uninstall)
       launchctl bootout "gui/${uid}/${label}" >/dev/null 2>&1 || true
       rm -rf "$app_bundle"
-      rm -f "$plist_path" "$legacy_bin_path" "$state_path" "$log_path"
+      rm -f "$plist_path" "$legacy_bin_path" "$cfg_path" "$state_path" "$log_path"
       info "global hotkey LaunchAgent stopped and removed"
       ;;
     *)
-      die "unknown hotkey action: $action (use: install, status, setup-auto-paste, restart, uninstall)"
+      die "unknown hotkey action: $action (use: install, set, status, setup-auto-paste, restart, uninstall)"
       ;;
   esac
 }

@@ -47,6 +47,14 @@ let keyMap: [String: UInt32] = [
     "`": UInt32(kVK_ANSI_Grave)
 ]
 
+let reverseKeyMap: [UInt32: String] = {
+    var m: [UInt32: String] = [:]
+    for (name, code) in keyMap {
+        m[code] = name
+    }
+    return m
+}()
+
 func parseHotkey(_ raw: String) -> HotkeySpec? {
     let parts = raw.lowercased()
         .split(separator: "+")
@@ -75,6 +83,128 @@ func parseHotkey(_ raw: String) -> HotkeySpec? {
 
     guard mods != 0, let code = keyCode else { return nil }
     return HotkeySpec(raw: raw, keyCode: code, modifiers: mods)
+}
+
+func formatKeyCombo(keyCode: UInt16, modifiers: NSEvent.ModifierFlags) -> String? {
+    let flags = modifiers.intersection([.command, .control, .option, .shift])
+    // Require at least one non-shift modifier (Cmd / Ctrl / Opt) so Shift+letter typing is never hijacked
+    let hasPrimary = flags.contains(.command) || flags.contains(.control) || flags.contains(.option)
+    guard hasPrimary, let keyName = reverseKeyMap[UInt32(keyCode)] else { return nil }
+
+    var parts: [String] = []
+    if flags.contains(.command) { parts.append("cmd") }
+    if flags.contains(.control) { parts.append("ctrl") }
+    if flags.contains(.option) { parts.append("opt") }
+    if flags.contains(.shift) { parts.append("shift") }
+    parts.append(keyName)
+    return parts.joined(separator: "+")
+}
+
+func displayHotkey(_ raw: String) -> String {
+    guard let spec = parseHotkey(raw) else { return raw }
+    var symbols: [String] = []
+    if (spec.modifiers & UInt32(controlKey)) != 0 { symbols.append("⌃") }
+    if (spec.modifiers & UInt32(optionKey)) != 0 { symbols.append("⌥") }
+    if (spec.modifiers & UInt32(shiftKey)) != 0 { symbols.append("⇧") }
+    if (spec.modifiers & UInt32(cmdKey)) != 0 { symbols.append("⌘") }
+    let keyName = reverseKeyMap[spec.keyCode] ?? raw
+    let prettyKey: String
+    switch keyName {
+    case "space": prettyKey = "Space"
+    case "return": prettyKey = "⏎"
+    case "tab": prettyKey = "⇥"
+    case "escape": prettyKey = "Esc"
+    default: prettyKey = keyName.uppercased()
+    }
+    symbols.append(prettyKey)
+    return symbols.joined(separator: " ")
+}
+
+struct HotkeyConfig {
+    var key: String
+    var autoPaste: Bool
+}
+
+func hotkeyConfigPath() -> String {
+    return (configDir() as NSString).appendingPathComponent("hotkey.json")
+}
+
+func loadHotkeyConfig(fallbackKey: String, fallbackAutoPaste: Bool) -> HotkeyConfig {
+    let path = hotkeyConfigPath()
+    guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        return HotkeyConfig(key: fallbackKey, autoPaste: fallbackAutoPaste)
+    }
+    let key = (obj["key"] as? String).flatMap { parseHotkey($0) != nil ? $0 : nil } ?? fallbackKey
+    let autoPaste = (obj["auto_paste"] as? Bool) ?? fallbackAutoPaste
+    return HotkeyConfig(key: key, autoPaste: autoPaste)
+}
+
+func saveHotkeyConfig(_ cfg: HotkeyConfig) {
+    let dir = configDir()
+    try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    let path = hotkeyConfigPath()
+    let payload: [String: Any] = [
+        "key": cfg.key,
+        "auto_paste": cfg.autoPaste,
+    ]
+    guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]) else {
+        return
+    }
+    let tmp = path + ".tmp.\(ProcessInfo.processInfo.processIdentifier)"
+    try? data.write(to: URL(fileURLWithPath: tmp), options: .atomic)
+    chmod(tmp, 0o600)
+    _ = rename(tmp, path)
+}
+
+final class HotkeyManager {
+    private var hotKeyRef: EventHotKeyRef?
+    private let hotKeyID = EventHotKeyID(signature: OSType(0x544F5450), id: 1) // 'TOTP'
+    private(set) var currentKey: String = ""
+
+    func register(keyCombo: String) -> Result<HotkeySpec, NSError> {
+        guard let spec = parseHotkey(keyCombo) else {
+            return .failure(NSError(domain: "touch-otp", code: 1, userInfo: [NSLocalizedDescriptionKey: "无效的快捷键组合：\(keyCombo)"]))
+        }
+        let prevKey = currentKey
+        unregister()
+
+        var ref: EventHotKeyRef?
+        let status = RegisterEventHotKey(
+            spec.keyCode,
+            spec.modifiers,
+            hotKeyID,
+            GetApplicationEventTarget(),
+            0,
+            &ref
+        )
+        if status == noErr, let validRef = ref {
+            hotKeyRef = validRef
+            currentKey = spec.raw
+            return .success(spec)
+        }
+        // Roll back to previous working hotkey if new combo conflicts
+        if !prevKey.isEmpty, let prevSpec = parseHotkey(prevKey) {
+            var rollbackRef: EventHotKeyRef?
+            if RegisterEventHotKey(prevSpec.keyCode, prevSpec.modifiers, hotKeyID, GetApplicationEventTarget(), 0, &rollbackRef) == noErr {
+                hotKeyRef = rollbackRef
+                currentKey = prevKey
+            }
+        }
+        return .failure(NSError(domain: "touch-otp", code: Int(status), userInfo: [NSLocalizedDescriptionKey: "快捷键冲突或无法注册（OSStatus \(status)）"]))
+    }
+
+    func unregister() {
+        if let ref = hotKeyRef {
+            UnregisterEventHotKey(ref)
+            hotKeyRef = nil
+        }
+    }
+
+    func resume() {
+        guard hotKeyRef == nil, !currentKey.isEmpty else { return }
+        _ = register(keyCombo: currentKey)
+    }
 }
 
 // MARK: - Index Data & Context Matching
@@ -720,8 +850,53 @@ func sendNotification(title: String, body: String) {
 // MARK: - Styled Components
 
 final class FloatingPanel: NSPanel {
+    var onOpenSettings: (() -> Void)?
+    var onEscape: (() -> Void)?
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
+
+    private func handleShortcutEvent(_ event: NSEvent) -> Bool {
+        let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        // Match physical comma key (kVK_ANSI_Comma) so Cmd+, works under both English and Chinese IME
+        if mods == .command && (event.keyCode == UInt16(kVK_ANSI_Comma) || event.charactersIgnoringModifiers == ",") {
+            if let handler = onOpenSettings {
+                handler()
+                return true
+            }
+        }
+        if mods.isEmpty && event.keyCode == UInt16(kVK_Escape) {
+            if let handler = onEscape {
+                handler()
+                return true
+            }
+        }
+        return false
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown && handleShortcutEvent(event) {
+            return
+        }
+        super.sendEvent(event)
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if handleShortcutEvent(event) { return true }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if handleShortcutEvent(event) { return }
+        super.keyDown(with: event)
+    }
+
+    override func cancelOperation(_ sender: Any?) {
+        if let handler = onEscape {
+            handler()
+        } else {
+            super.cancelOperation(sender)
+        }
+    }
 }
 
 final class TagBadgeView: NSView {
@@ -893,12 +1068,377 @@ final class OTPRowView: NSTableCellView {
     }
 }
 
+// MARK: - Native GUI Preferences Panel (Hotkey Recorder & Auto-Paste)
+
+final class SettingsPanelController: NSObject, NSWindowDelegate {
+    private let panel: FloatingPanel
+    private let hotkeyManager: HotkeyManager?
+    private let getConfig: () -> HotkeyConfig
+    private let onConfigUpdated: (HotkeyConfig) -> Void
+    private let onClosed: () -> Void
+
+    private let shortcutPill = NSTextField(labelWithString: "")
+    private let recordButton = NSButton(title: "修改快捷键", target: nil, action: nil)
+    private let statusLabel = NSTextField(labelWithString: "")
+    private let autoPasteSwitch = NSSwitch()
+    private let axStatusLabel = NSTextField(labelWithString: "")
+
+    private var isRecording = false
+    private var keyMonitor: Any?
+
+    init(
+        hotkeyManager: HotkeyManager?,
+        getConfig: @escaping () -> HotkeyConfig,
+        onConfigUpdated: @escaping (HotkeyConfig) -> Void,
+        onClosed: @escaping () -> Void
+    ) {
+        self.hotkeyManager = hotkeyManager
+        self.getConfig = getConfig
+        self.onConfigUpdated = onConfigUpdated
+        self.onClosed = onClosed
+
+        let width: CGFloat = 436
+        let height: CGFloat = 252
+        panel = FloatingPanel(
+            contentRect: NSRect(x: 0, y: 0, width: width, height: height),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        super.init()
+        buildUI(width: width, height: height)
+    }
+
+    private func buildUI(width: CGFloat, height: CGFloat) {
+        panel.isFloatingPanel = true
+        panel.level = .statusBar
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        panel.backgroundColor = .clear
+        panel.isOpaque = false
+        panel.hasShadow = true
+        panel.delegate = self
+        panel.onEscape = { [weak self] in
+            guard let self = self else { return }
+            if self.isRecording {
+                self.stopRecording(restoreHotkey: true)
+                self.refreshState()
+            } else {
+                self.close()
+                self.onClosed()
+            }
+        }
+
+        let visual = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        visual.material = .popover
+        visual.blendingMode = .behindWindow
+        visual.state = .active
+        visual.wantsLayer = true
+        visual.layer?.cornerRadius = 14
+        visual.layer?.masksToBounds = true
+        visual.layer?.borderWidth = 1
+        visual.layer?.borderColor = NSColor.labelColor.withAlphaComponent(0.16).cgColor
+        panel.contentView = visual
+
+        // Header
+        let gearIcon = NSImageView()
+        gearIcon.translatesAutoresizingMaskIntoConstraints = false
+        if let img = NSImage(systemSymbolName: "gearshape.fill", accessibilityDescription: "Settings") {
+            gearIcon.image = img.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 14, weight: .semibold))
+            gearIcon.contentTintColor = .controlAccentColor
+        }
+        visual.addSubview(gearIcon)
+
+        let titleLabel = NSTextField(labelWithString: "TouchOTP 快捷键与偏好设置")
+        titleLabel.font = NSFont.systemFont(ofSize: 14, weight: .semibold)
+        titleLabel.textColor = .labelColor
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        visual.addSubview(titleLabel)
+
+        let closeBtn = NSButton(title: "", target: self, action: #selector(closeClicked))
+        closeBtn.isBordered = false
+        closeBtn.translatesAutoresizingMaskIntoConstraints = false
+        if let img = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: "Close") {
+            closeBtn.image = img.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 15, weight: .regular))
+            closeBtn.contentTintColor = .secondaryLabelColor
+        }
+        visual.addSubview(closeBtn)
+
+        let div1 = NSView()
+        div1.wantsLayer = true
+        div1.layer?.backgroundColor = NSColor.separatorColor.cgColor
+        div1.translatesAutoresizingMaskIntoConstraints = false
+        visual.addSubview(div1)
+
+        // Row 1: Hotkey recorder
+        let keyTitle = NSTextField(labelWithString: "全局呼出快捷键")
+        keyTitle.font = NSFont.systemFont(ofSize: 13, weight: .medium)
+        keyTitle.textColor = .labelColor
+        keyTitle.translatesAutoresizingMaskIntoConstraints = false
+        visual.addSubview(keyTitle)
+
+        let pillContainer = NSView()
+        pillContainer.wantsLayer = true
+        pillContainer.layer?.cornerRadius = 7
+        pillContainer.layer?.borderWidth = 1
+        pillContainer.layer?.borderColor = NSColor.separatorColor.cgColor
+        pillContainer.layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.35).cgColor
+        pillContainer.translatesAutoresizingMaskIntoConstraints = false
+        visual.addSubview(pillContainer)
+
+        shortcutPill.font = NSFont.monospacedSystemFont(ofSize: 12.5, weight: .semibold)
+        shortcutPill.textColor = .labelColor
+        shortcutPill.alignment = .center
+        shortcutPill.translatesAutoresizingMaskIntoConstraints = false
+        pillContainer.addSubview(shortcutPill)
+
+        recordButton.bezelStyle = .rounded
+        recordButton.target = self
+        recordButton.action = #selector(toggleRecording)
+        recordButton.translatesAutoresizingMaskIntoConstraints = false
+        visual.addSubview(recordButton)
+
+        statusLabel.font = NSFont.systemFont(ofSize: 11, weight: .regular)
+        statusLabel.textColor = .secondaryLabelColor
+        statusLabel.translatesAutoresizingMaskIntoConstraints = false
+        visual.addSubview(statusLabel)
+
+        let div2 = NSView()
+        div2.wantsLayer = true
+        div2.layer?.backgroundColor = NSColor.separatorColor.cgColor
+        div2.translatesAutoresizingMaskIntoConstraints = false
+        visual.addSubview(div2)
+
+        // Row 2: Auto-paste toggle
+        let apTitle = NSTextField(labelWithString: "空输入框自动填入")
+        apTitle.font = NSFont.systemFont(ofSize: 13, weight: .medium)
+        apTitle.textColor = .labelColor
+        apTitle.translatesAutoresizingMaskIntoConstraints = false
+        visual.addSubview(apTitle)
+
+        let apSub = NSTextField(labelWithString: "仅当原焦点为空白单行输入框时，Touch ID 后自动 Cmd+V")
+        apSub.font = NSFont.systemFont(ofSize: 11, weight: .regular)
+        apSub.textColor = .secondaryLabelColor
+        apSub.translatesAutoresizingMaskIntoConstraints = false
+        visual.addSubview(apSub)
+
+        autoPasteSwitch.target = self
+        autoPasteSwitch.action = #selector(autoPasteToggled)
+        autoPasteSwitch.translatesAutoresizingMaskIntoConstraints = false
+        visual.addSubview(autoPasteSwitch)
+
+        // Row 3: Accessibility status & open button
+        axStatusLabel.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        axStatusLabel.translatesAutoresizingMaskIntoConstraints = false
+        visual.addSubview(axStatusLabel)
+
+        let axButton = NSButton(title: "打开辅助功能设置", target: self, action: #selector(openAccessibilitySettings))
+        axButton.bezelStyle = .rounded
+        axButton.controlSize = .small
+        axButton.translatesAutoresizingMaskIntoConstraints = false
+        visual.addSubview(axButton)
+
+        // Footer hint
+        let hintLabel = NSTextField(labelWithString: "实时保存至 ~/.config/touch-otp/hotkey.json · 改键无需重启或重新授权")
+        hintLabel.font = NSFont.systemFont(ofSize: 10.5, weight: .regular)
+        hintLabel.textColor = .tertiaryLabelColor
+        hintLabel.translatesAutoresizingMaskIntoConstraints = false
+        visual.addSubview(hintLabel)
+
+        NSLayoutConstraint.activate([
+            gearIcon.leadingAnchor.constraint(equalTo: visual.leadingAnchor, constant: 18),
+            gearIcon.topAnchor.constraint(equalTo: visual.topAnchor, constant: 16),
+            gearIcon.widthAnchor.constraint(equalToConstant: 16),
+            gearIcon.heightAnchor.constraint(equalToConstant: 16),
+
+            titleLabel.leadingAnchor.constraint(equalTo: gearIcon.trailingAnchor, constant: 8),
+            titleLabel.centerYAnchor.constraint(equalTo: gearIcon.centerYAnchor),
+
+            closeBtn.trailingAnchor.constraint(equalTo: visual.trailingAnchor, constant: -14),
+            closeBtn.centerYAnchor.constraint(equalTo: gearIcon.centerYAnchor),
+            closeBtn.widthAnchor.constraint(equalToConstant: 22),
+            closeBtn.heightAnchor.constraint(equalToConstant: 22),
+
+            div1.topAnchor.constraint(equalTo: gearIcon.bottomAnchor, constant: 14),
+            div1.leadingAnchor.constraint(equalTo: visual.leadingAnchor),
+            div1.trailingAnchor.constraint(equalTo: visual.trailingAnchor),
+            div1.heightAnchor.constraint(equalToConstant: 1),
+
+            keyTitle.leadingAnchor.constraint(equalTo: visual.leadingAnchor, constant: 18),
+            keyTitle.topAnchor.constraint(equalTo: div1.bottomAnchor, constant: 18),
+
+            recordButton.trailingAnchor.constraint(equalTo: visual.trailingAnchor, constant: -18),
+            recordButton.centerYAnchor.constraint(equalTo: keyTitle.centerYAnchor),
+
+            pillContainer.trailingAnchor.constraint(equalTo: recordButton.leadingAnchor, constant: -10),
+            pillContainer.centerYAnchor.constraint(equalTo: keyTitle.centerYAnchor),
+            pillContainer.heightAnchor.constraint(equalToConstant: 26),
+            pillContainer.widthAnchor.constraint(greaterThanOrEqualToConstant: 92),
+
+            shortcutPill.leadingAnchor.constraint(equalTo: pillContainer.leadingAnchor, constant: 10),
+            shortcutPill.trailingAnchor.constraint(equalTo: pillContainer.trailingAnchor, constant: -10),
+            shortcutPill.centerYAnchor.constraint(equalTo: pillContainer.centerYAnchor),
+
+            statusLabel.leadingAnchor.constraint(equalTo: visual.leadingAnchor, constant: 18),
+            statusLabel.trailingAnchor.constraint(equalTo: visual.trailingAnchor, constant: -18),
+            statusLabel.topAnchor.constraint(equalTo: keyTitle.bottomAnchor, constant: 8),
+
+            div2.topAnchor.constraint(equalTo: statusLabel.bottomAnchor, constant: 14),
+            div2.leadingAnchor.constraint(equalTo: visual.leadingAnchor, constant: 18),
+            div2.trailingAnchor.constraint(equalTo: visual.trailingAnchor, constant: -18),
+            div2.heightAnchor.constraint(equalToConstant: 1),
+
+            apTitle.leadingAnchor.constraint(equalTo: visual.leadingAnchor, constant: 18),
+            apTitle.topAnchor.constraint(equalTo: div2.bottomAnchor, constant: 14),
+
+            apSub.leadingAnchor.constraint(equalTo: visual.leadingAnchor, constant: 18),
+            apSub.topAnchor.constraint(equalTo: apTitle.bottomAnchor, constant: 3),
+
+            autoPasteSwitch.trailingAnchor.constraint(equalTo: visual.trailingAnchor, constant: -18),
+            autoPasteSwitch.centerYAnchor.constraint(equalTo: apTitle.centerYAnchor, constant: 6),
+
+            axStatusLabel.leadingAnchor.constraint(equalTo: visual.leadingAnchor, constant: 18),
+            axStatusLabel.topAnchor.constraint(equalTo: apSub.bottomAnchor, constant: 14),
+
+            axButton.trailingAnchor.constraint(equalTo: visual.trailingAnchor, constant: -18),
+            axButton.centerYAnchor.constraint(equalTo: axStatusLabel.centerYAnchor),
+
+            hintLabel.leadingAnchor.constraint(equalTo: visual.leadingAnchor, constant: 18),
+            hintLabel.bottomAnchor.constraint(equalTo: visual.bottomAnchor, constant: -12),
+        ])
+    }
+
+    func show(relativeTo parentFrame: NSRect) {
+        stopRecording(restoreHotkey: false)
+        refreshState()
+        let x = parentFrame.midX - panel.frame.width / 2
+        let y = parentFrame.midY - panel.frame.height / 2
+        panel.setFrameOrigin(NSPoint(x: x, y: y))
+        NSApp.activate(ignoringOtherApps: true)
+        panel.makeKeyAndOrderFront(nil)
+    }
+
+    func close() {
+        stopRecording(restoreHotkey: true)
+        panel.orderOut(nil)
+    }
+
+    private func refreshState() {
+        let cfg = getConfig()
+        shortcutPill.stringValue = displayHotkey(cfg.key)
+        recordButton.title = isRecording ? "按下新快捷键…" : "修改快捷键"
+        recordButton.isEnabled = (hotkeyManager != nil)
+        if hotkeyManager == nil {
+            statusLabel.stringValue = "当前为单次选择模式；运行 touch-otp hotkey install 后可实时改键"
+            statusLabel.textColor = .secondaryLabelColor
+        } else if !isRecording {
+            statusLabel.stringValue = "支持 ⌘ / ⌃ / ⌥ + 字母 / 数字 / F1–F12（例如 ⌘⇧F12、⌃⌥O）"
+            statusLabel.textColor = .secondaryLabelColor
+        }
+        autoPasteSwitch.state = cfg.autoPaste ? .on : .off
+        let trusted = AXIsProcessTrusted()
+        axStatusLabel.stringValue = trusted ? "● 辅助功能已授权（支持自动填入）" : "● 未授权辅助功能（当前仅复制）"
+        axStatusLabel.textColor = trusted ? .systemGreen : .systemOrange
+    }
+
+    @objc private func toggleRecording() {
+        if isRecording {
+            stopRecording(restoreHotkey: true)
+            refreshState()
+            return
+        }
+        isRecording = true
+        hotkeyManager?.unregister()
+        recordButton.title = "按下新快捷键…"
+        shortcutPill.stringValue = "等待按键…"
+        statusLabel.stringValue = "请直接按下新的组合键，按 Esc 取消"
+        statusLabel.textColor = .controlAccentColor
+
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self = self, self.isRecording else { return event }
+            let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
+            if event.keyCode == UInt16(kVK_Escape) && mods.isEmpty {
+                self.stopRecording(restoreHotkey: true)
+                self.refreshState()
+                return nil
+            }
+            guard let combo = formatKeyCombo(keyCode: event.keyCode, modifiers: mods) else {
+                self.statusLabel.stringValue = "需包含 ⌘ / ⌃ / ⌥ 修饰键且为支持的按键，请重试或按 Esc 取消"
+                self.statusLabel.textColor = .systemOrange
+                return nil
+            }
+            if let mgr = self.hotkeyManager {
+                switch mgr.register(keyCombo: combo) {
+                case .success:
+                    var cfg = self.getConfig()
+                    cfg.key = combo
+                    saveHotkeyConfig(cfg)
+                    self.onConfigUpdated(cfg)
+                    self.stopRecording(restoreHotkey: false)
+                    self.shortcutPill.stringValue = displayHotkey(combo)
+                    self.recordButton.title = "修改快捷键"
+                    self.statusLabel.stringValue = "已生效：\(displayHotkey(combo))（\(combo)）"
+                    self.statusLabel.textColor = .systemGreen
+                    fputs("touch-otp-hotkey: updated hotkey via GUI -> \(combo)\n", stderr)
+                case .failure(let err):
+                    self.statusLabel.stringValue = err.localizedDescription
+                    self.statusLabel.textColor = .systemRed
+                }
+            }
+            return nil
+        }
+    }
+
+    private func stopRecording(restoreHotkey: Bool) {
+        if let mon = keyMonitor {
+            NSEvent.removeMonitor(mon)
+            keyMonitor = nil
+        }
+        if isRecording {
+            isRecording = false
+            if restoreHotkey {
+                hotkeyManager?.resume()
+            }
+        }
+    }
+
+    @objc private func autoPasteToggled() {
+        var cfg = getConfig()
+        cfg.autoPaste = (autoPasteSwitch.state == .on)
+        saveHotkeyConfig(cfg)
+        onConfigUpdated(cfg)
+        writeRuntimeState(autoPasteEnabled: cfg.autoPaste)
+        statusLabel.stringValue = cfg.autoPaste ? "已开启空输入框自动填入" : "已切换为仅复制到剪贴板"
+        statusLabel.textColor = .secondaryLabelColor
+    }
+
+    @objc private func openAccessibilitySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+        let appURL = URL(fileURLWithPath: (configDir() as NSString).appendingPathComponent("TouchOTP.app"))
+        if FileManager.default.fileExists(atPath: appURL.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([appURL])
+        }
+    }
+
+    @objc private func closeClicked() {
+        close()
+        onClosed()
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        close()
+        onClosed()
+    }
+}
+
 // MARK: - Search Palette Controller
 
 final class PaletteController: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate, NSWindowDelegate {
     private let cliPath: String
     private let pickOnceMode: Bool
-    private let autoPasteEnabled: Bool
+    private let hotkeyManager: HotkeyManager?
+    var currentConfig: HotkeyConfig
 
     private var panel: FloatingPanel!
     private var searchField: NSTextField!
@@ -907,7 +1447,9 @@ final class PaletteController: NSObject, NSTableViewDataSource, NSTableViewDeleg
     private var scrollView: NSScrollView!
     private var footerLeft: NSTextField!
     private var footerRight: NSTextField!
+    private var settingsButton: NSButton!
     private var emptyLabel: NSTextField!
+    private var settingsController: SettingsPanelController?
 
     private var allEntries: [OTPEntry] = []
     private var filteredEntries: [OTPEntry] = []
@@ -915,11 +1457,13 @@ final class PaletteController: NSObject, NSTableViewDataSource, NSTableViewDeleg
     private var previousApp: NSRunningApplication?
     private var preShowFocusState: FocusInspectionState = .notInput
     private var isVisible = false
+    private var isSettingsOpen = false
 
-    init(cliPath: String, pickOnceMode: Bool, autoPasteEnabled: Bool = true) {
+    init(cliPath: String, pickOnceMode: Bool, config: HotkeyConfig, hotkeyManager: HotkeyManager? = nil) {
         self.cliPath = cliPath
         self.pickOnceMode = pickOnceMode
-        self.autoPasteEnabled = autoPasteEnabled
+        self.currentConfig = config
+        self.hotkeyManager = hotkeyManager
         super.init()
         buildUI()
     }
@@ -941,6 +1485,12 @@ final class PaletteController: NSObject, NSTableViewDataSource, NSTableViewDeleg
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         panel.isMovableByWindowBackground = true
         panel.delegate = self
+        panel.onOpenSettings = { [weak self] in
+            self?.openSettings()
+        }
+        panel.onEscape = { [weak self] in
+            self?.dismiss(restorePreviousApp: true)
+        }
 
         let visual = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: width, height: height))
         visual.material = .popover
@@ -1072,6 +1622,17 @@ final class PaletteController: NSObject, NSTableViewDataSource, NSTableViewDeleg
         footerRight.setContentHuggingPriority(.required, for: .horizontal)
         footer.addSubview(footerRight)
 
+        settingsButton = NSButton(title: "", target: self, action: #selector(openSettings))
+        settingsButton.isBordered = false
+        settingsButton.toolTip = "快捷键与自动填入设置 (⌘,)"
+        settingsButton.translatesAutoresizingMaskIntoConstraints = false
+        if let img = NSImage(systemSymbolName: "gearshape", accessibilityDescription: "Settings") {
+            let cfg = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
+            settingsButton.image = img.withSymbolConfiguration(cfg)
+            settingsButton.contentTintColor = .secondaryLabelColor
+        }
+        footer.addSubview(settingsButton)
+
         NSLayoutConstraint.activate([
             header.topAnchor.constraint(equalTo: visual.topAnchor),
             header.leadingAnchor.constraint(equalTo: visual.leadingAnchor),
@@ -1122,8 +1683,13 @@ final class PaletteController: NSObject, NSTableViewDataSource, NSTableViewDeleg
             footerLeft.trailingAnchor.constraint(lessThanOrEqualTo: footerRight.leadingAnchor, constant: -10),
             footerLeft.centerYAnchor.constraint(equalTo: footer.centerYAnchor),
 
-            footerRight.trailingAnchor.constraint(equalTo: footer.trailingAnchor, constant: -16),
+            footerRight.trailingAnchor.constraint(equalTo: settingsButton.leadingAnchor, constant: -10),
             footerRight.centerYAnchor.constraint(equalTo: footer.centerYAnchor),
+
+            settingsButton.trailingAnchor.constraint(equalTo: footer.trailingAnchor, constant: -14),
+            settingsButton.centerYAnchor.constraint(equalTo: footer.centerYAnchor),
+            settingsButton.widthAnchor.constraint(equalToConstant: 18),
+            settingsButton.heightAnchor.constraint(equalToConstant: 18),
         ])
     }
 
@@ -1136,12 +1702,12 @@ final class PaletteController: NSObject, NSTableViewDataSource, NSTableViewDeleg
     }
 
     func show() {
-        writeRuntimeState(autoPasteEnabled: autoPasteEnabled)
+        writeRuntimeState(autoPasteEnabled: currentConfig.autoPaste)
         previousApp = NSWorkspace.shared.frontmostApplication
         var focusedElement: AXUIElement? = nil
         if let prev = previousApp,
            prev.processIdentifier != ProcessInfo.processInfo.processIdentifier {
-            if autoPasteEnabled {
+            if currentConfig.autoPaste {
                 let focusRes = inspectFocusedInput(
                     pid: prev.processIdentifier,
                     bundleId: prev.bundleIdentifier,
@@ -1201,8 +1767,44 @@ final class PaletteController: NSObject, NSTableViewDataSource, NSTableViewDeleg
         panel.makeFirstResponder(searchField)
     }
 
+    @objc private func openSettings() {
+        guard isVisible, !isSettingsOpen else { return }
+        isSettingsOpen = true
+        if settingsController == nil {
+            settingsController = SettingsPanelController(
+                hotkeyManager: hotkeyManager,
+                getConfig: { [weak self] in
+                    self?.currentConfig ?? HotkeyConfig(key: "cmd+shift+f12", autoPaste: true)
+                },
+                onConfigUpdated: { [weak self] updated in
+                    self?.currentConfig = updated
+                    self?.updateFooterRightHint()
+                },
+                onClosed: { [weak self] in
+                    guard let self = self else { return }
+                    self.isSettingsOpen = false
+                    if self.isVisible {
+                        self.panel.makeKeyAndOrderFront(nil)
+                        self.panel.makeFirstResponder(self.searchField)
+                    }
+                }
+            )
+        }
+        settingsController?.show(relativeTo: panel.frame)
+    }
+
+    private func updateFooterRightHint() {
+        footerRight.stringValue = (currentConfig.autoPaste && preShowFocusState == .emptyInput)
+            ? "↑↓ 选择  ·  ⏎ Touch ID 自动填入  ·  Esc 关闭"
+            : "↑↓ 选择  ·  ⏎ Touch ID 复制  ·  Esc 关闭"
+    }
+
     private func dismiss(restorePreviousApp: Bool) {
         guard isVisible else { return }
+        if isSettingsOpen {
+            isSettingsOpen = false
+            settingsController?.close()
+        }
         isVisible = false
         panel.orderOut(nil)
         if restorePreviousApp, let prev = previousApp, prev.processIdentifier != ProcessInfo.processInfo.processIdentifier {
@@ -1217,7 +1819,7 @@ final class PaletteController: NSObject, NSTableViewDataSource, NSTableViewDeleg
         guard selectedIndex >= 0 && selectedIndex < filteredEntries.count else { return }
         let alias = filteredEntries[selectedIndex].alias
         let prev = previousApp
-        let shouldAutoPaste = autoPasteEnabled && (preShowFocusState == .emptyInput || preShowFocusState == .coldUnknown)
+        let shouldAutoPaste = currentConfig.autoPaste && (preShowFocusState == .emptyInput || preShowFocusState == .coldUnknown)
         isVisible = false
         panel.orderOut(nil)
         if let prev = prev, prev.processIdentifier != ProcessInfo.processInfo.processIdentifier {
@@ -1295,6 +1897,7 @@ final class PaletteController: NSObject, NSTableViewDataSource, NSTableViewDeleg
     // MARK: NSWindowDelegate
 
     func windowDidResignKey(_ notification: Notification) {
+        if isSettingsOpen { return }
         dismiss(restorePreviousApp: false)
     }
 
@@ -1469,23 +2072,40 @@ if selfTest {
     let (rPinned, _) = rankEntries(samplePinned, context: "")
     expect(rPinned.first?.alias == "z-pinned", "pinned entry ranks ahead on tied score")
 
-    print("SWIFT_SELF_TEST_OK (33 assertions passed)")
+    // 6. Hotkey reverse formatter & display symbol tests
+    expect(formatKeyCombo(keyCode: UInt16(kVK_F12), modifiers: [.command, .shift]) == "cmd+shift+f12", "format Cmd+Shift+F12")
+    expect(formatKeyCombo(keyCode: UInt16(kVK_ANSI_O), modifiers: [.control, .option]) == "ctrl+opt+o", "format Ctrl+Opt+O")
+    expect(formatKeyCombo(keyCode: UInt16(kVK_ANSI_A), modifiers: [.shift]) == nil, "reject Shift+A without Cmd/Ctrl/Opt")
+    expect(formatKeyCombo(keyCode: UInt16(kVK_F12), modifiers: []) == nil, "reject bare F12 without modifiers")
+    expect(displayHotkey("cmd+shift+f12") == "⇧ ⌘ F12", "display cmd+shift+f12 symbols")
+    expect(displayHotkey("ctrl+opt+o") == "⌃ ⌥ O", "display ctrl+opt+o symbols")
+
+    print("SWIFT_SELF_TEST_OK (39 assertions passed)")
     exit(0)
 }
 
+var sighupSource: DispatchSourceSignal?
+
 if !pickOnce {
-    guard let spec = parseHotkey(keyArg) else {
-        fputs("touch-otp-hotkey: invalid hotkey '\(keyArg)' (example: cmd+shift+f12 or ctrl+opt+o)\n", stderr)
-        exit(1)
-    }
     if checkOnly {
+        guard let spec = parseHotkey(keyArg) else {
+            fputs("touch-otp-hotkey: invalid hotkey '\(keyArg)' (example: cmd+shift+f12 or ctrl+opt+o)\n", stderr)
+            exit(1)
+        }
         print("OK \(spec.raw) keyCode=\(spec.keyCode) modifiers=\(spec.modifiers)")
         exit(0)
     }
 
+    let initialConfig = loadHotkeyConfig(fallbackKey: keyArg, fallbackAutoPaste: autoPasteEnabled)
+    guard parseHotkey(initialConfig.key) != nil else {
+        fputs("touch-otp-hotkey: invalid hotkey '\(initialConfig.key)' (example: cmd+shift+f12 or ctrl+opt+o)\n", stderr)
+        exit(1)
+    }
+
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
-    globalPalette = PaletteController(cliPath: execArg, pickOnceMode: false, autoPasteEnabled: autoPasteEnabled)
+    let hotkeyManager = HotkeyManager()
+    globalPalette = PaletteController(cliPath: execArg, pickOnceMode: false, config: initialConfig, hotkeyManager: hotkeyManager)
 
     var eventType = EventTypeSpec(
         eventClass: OSType(kEventClassKeyboard),
@@ -1505,29 +2125,44 @@ if !pickOnce {
         exit(1)
     }
 
-    let hotKeyID = EventHotKeyID(signature: OSType(0x544F5450), id: 1) // 'TOTP'
-    var hotKeyRef: EventHotKeyRef?
-    let regStatus = RegisterEventHotKey(
-        spec.keyCode,
-        spec.modifiers,
-        hotKeyID,
-        GetApplicationEventTarget(),
-        0,
-        &hotKeyRef
-    )
-    guard regStatus == noErr else {
-        fputs("touch-otp-hotkey: RegisterEventHotKey failed (\(regStatus)) for '\(spec.raw)'\n", stderr)
+    switch hotkeyManager.register(keyCombo: initialConfig.key) {
+    case .success(let spec):
+        writeRuntimeState(autoPasteEnabled: initialConfig.autoPaste)
+        let axState = AXIsProcessTrusted() ? "trusted" : "untrusted"
+        fputs("touch-otp-hotkey: listening on \(spec.raw) (native search palette, accessibility=\(axState), auto_paste=\(initialConfig.autoPaste))\n", stderr)
+    case .failure(let err):
+        fputs("touch-otp-hotkey: \(err.localizedDescription) for '\(initialConfig.key)'\n", stderr)
         exit(1)
     }
 
-    writeRuntimeState(autoPasteEnabled: autoPasteEnabled)
-    let axState = AXIsProcessTrusted() ? "trusted" : "untrusted"
-    fputs("touch-otp-hotkey: listening on \(spec.raw) (native search palette, accessibility=\(axState))\n", stderr)
+    // Live-reload ~/.config/touch-otp/hotkey.json on SIGHUP (zero restart, zero recompile)
+    signal(SIGHUP, SIG_IGN)
+    let sigSrc = DispatchSource.makeSignalSource(signal: SIGHUP, queue: .main)
+    sigSrc.setEventHandler {
+        let fallbackKey = globalPalette?.currentConfig.key ?? keyArg
+        let fallbackAP = globalPalette?.currentConfig.autoPaste ?? autoPasteEnabled
+        let reloaded = loadHotkeyConfig(fallbackKey: fallbackKey, fallbackAutoPaste: fallbackAP)
+        if reloaded.key != hotkeyManager.currentKey {
+            switch hotkeyManager.register(keyCombo: reloaded.key) {
+            case .success(let spec):
+                fputs("touch-otp-hotkey: reloaded hotkey -> \(spec.raw)\n", stderr)
+            case .failure(let err):
+                fputs("touch-otp-hotkey: reload hotkey failed: \(err.localizedDescription)\n", stderr)
+            }
+        }
+        globalPalette?.currentConfig = reloaded
+        writeRuntimeState(autoPasteEnabled: reloaded.autoPaste)
+        fputs("touch-otp-hotkey: reloaded config key=\(reloaded.key) auto_paste=\(reloaded.autoPaste)\n", stderr)
+    }
+    sigSrc.resume()
+    sighupSource = sigSrc
+
     app.run()
 } else {
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
-    globalPalette = PaletteController(cliPath: execArg, pickOnceMode: true, autoPasteEnabled: autoPasteEnabled)
+    let initialConfig = loadHotkeyConfig(fallbackKey: keyArg, fallbackAutoPaste: autoPasteEnabled)
+    globalPalette = PaletteController(cliPath: execArg, pickOnceMode: true, config: initialConfig, hotkeyManager: nil)
     DispatchQueue.main.async {
         globalPalette?.show()
     }

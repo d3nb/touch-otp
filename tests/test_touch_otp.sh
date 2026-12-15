@@ -109,7 +109,7 @@ printf 'Running touch-otp test suite (TOUCH_OTP_DIR=%s)\n' "$TOUCH_OTP_DIR"
 # ---------------------------------------------------------------------------
 section "1. CLI basics, version, help, status & permissions"
 # ---------------------------------------------------------------------------
-assert_eq "version output" "touch-otp 0.2.1" "$("$CLI" --version)"
+assert_eq "version output" "touch-otp 0.3.0" "$("$CLI" --version)"
 assert_contains "help lists hotkey command" "hotkey [action]" "$("$CLI" --help)"
 assert_fails "unknown command exits non-zero" "$CLI" nonexistent-subcmd
 assert_contains "status reports config dir" "$TOUCH_OTP_DIR" "$("$CLI" status)"
@@ -323,10 +323,28 @@ if [[ "$(uname -s)" == "Darwin" ]] && command -v swiftc >/dev/null 2>&1; then
   ax_state="$("$HOTKEY_TEST_BIN" --check-accessibility)"
   assert_eq "hotkey --check-accessibility outputs GRANTED or NOT_GRANTED" "1" "$([[ "$ax_state" == "GRANTED" || "$ax_state" == "NOT_GRANTED" ]] && echo 1 || echo 0)"
   swift_res="$("$HOTKEY_TEST_BIN" --self-test)"
-  assert_contains "Swift --self-test passes all 33 parser/ranking/search/auto-paste assertions" "SWIFT_SELF_TEST_OK" "$swift_res"
+  assert_contains "Swift --self-test passes all 39 parser/ranking/search/auto-paste/formatter assertions" "SWIFT_SELF_TEST_OK" "$swift_res"
   assert_eq "macOS AppIcon.icns asset is present" "1" "$([[ -f "${REPO_DIR}/assets/AppIcon.icns" ]] && echo 1 || echo 0)"
   assert_eq "README icon.png asset is present" "1" "$([[ -f "${REPO_DIR}/assets/icon.png" ]] && echo 1 || echo 0)"
 fi
+
+# Isolated hotkey.json config & hotkey set tests (isolated HOME + mocked launchctl so live LaunchAgent is never touched)
+mkdir -p "${TMP_DIR}/fake-home"
+cat > "${MOCK_BIN}/launchctl" <<'MOCK'
+#!/usr/bin/env bash
+exit 1
+MOCK
+chmod 755 "${MOCK_BIN}/launchctl"
+HOME="${TMP_DIR}/fake-home" PATH="${MOCK_BIN}:${PATH}" "$CLI" hotkey set --key "ctrl+opt+k" --no-auto-paste >/dev/null 2>&1
+assert_eq "hotkey set writes hotkey.json with 600 perms" "600" "$(stat -f '%Lp' "${TOUCH_OTP_DIR}/hotkey.json" 2>/dev/null || stat -c '%a' "${TOUCH_OTP_DIR}/hotkey.json")"
+assert_eq "hotkey set persists chosen key in hotkey.json" "ctrl+opt+k" "$(jq -r '.key' "${TOUCH_OTP_DIR}/hotkey.json")"
+assert_eq "hotkey set persists auto_paste=false in hotkey.json" "false" "$(jq -r '.auto_paste' "${TOUCH_OTP_DIR}/hotkey.json")"
+HOME="${TMP_DIR}/fake-home" PATH="${MOCK_BIN}:${PATH}" "$CLI" hotkey set --auto-paste >/dev/null 2>&1
+assert_eq "hotkey set --auto-paste keeps existing key while enabling auto_paste" "ctrl+opt+k" "$(jq -r '.key' "${TOUCH_OTP_DIR}/hotkey.json")"
+assert_eq "hotkey set --auto-paste flips auto_paste=true" "true" "$(jq -r '.auto_paste' "${TOUCH_OTP_DIR}/hotkey.json")"
+assert_fails "hotkey set rejects invalid hotkey combo" env HOME="${TMP_DIR}/fake-home" PATH="${MOCK_BIN}:${PATH}" "$CLI" hotkey set --key "invalidkey"
+hk_status_out="$(HOME="${TMP_DIR}/fake-home" PATH="${MOCK_BIN}:${PATH}" "$CLI" hotkey status)"
+assert_contains "hotkey status reads key from hotkey.json" "Key combo    : ctrl+opt+k" "$hk_status_out"
 
 # ---------------------------------------------------------------------------
 section "14. Policy reset"

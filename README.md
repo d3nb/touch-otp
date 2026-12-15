@@ -122,10 +122,15 @@ Trigger a Spotlight/Raycast-style frosted-glass floating search palette from **a
 # Compiles a native Swift Carbon hotkey + floating search palette LaunchAgent
 touch-otp hotkey install --key cmd+shift+f12   # or: --key ctrl+opt+o
 touch-otp hotkey status
+
+# Change hotkey or toggle auto-paste live (zero recompile, preserves Accessibility permission)
+touch-otp hotkey set --key ctrl+opt+o
+touch-otp hotkey set --no-auto-paste           # or: --auto-paste
 ```
 
 When triggered, the floating palette inspects your frontmost browser tab URL (any Chromium / WebKit / Firefox browser via Accessibility when granted, with AppleScript fallback for Chrome / Arc / Safari / Brave / Edge / Chromium), pre-selects the top matching entry, lets you narrow with **space-separated multi-keyword search** (e.g. `git work`), prompts Touch ID, copies the 6-digit OTP to the clipboard, and shows a brief macOS notification with remaining seconds.
 
+- **In-Palette GUI Preferences (`⚙` or `⌘,`)**: Click the gear icon in the bottom-right footer (or press `⌘,`) to record a new global hotkey live, toggle empty-input auto-paste, and check or open macOS Accessibility settings—saved immediately to `~/.config/touch-otp/hotkey.json` without restarting or losing Accessibility permissions.
 - **Optional Auto-Paste into Empty Inputs**: Run `touch-otp hotkey setup-auto-paste` to open **System Settings → Privacy & Security → Accessibility** and reveal `~/.config/touch-otp/TouchOTP.app` in Finder, drag `TouchOTP.app` into the Accessibility list, then run `touch-otp hotkey restart`. Once granted, `touch-otp` detects whether your cursor was in an **empty editable text field** (such as a browser OTP input box—never multi-line editors or chat `AXTextArea`), re-verifies focus after Touch ID, and automatically pastes the 6-digit code via `Cmd+V` (while still keeping it in the clipboard). Without Accessibility permission—or when installed with `--no-auto-paste`—it cleanly falls back to copy-only with zero prompts. Note that recompiling `TouchOTP.app` on upgrade requires re-adding or re-toggling it in Accessibility.
 - To remove the daemon anytime, run `touch-otp hotkey uninstall`.
 
