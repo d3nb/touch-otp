@@ -18,12 +18,14 @@ umask 077
 
 export PATH="${PATH}:/opt/homebrew/bin:/usr/local/bin:${HOME}/.local/bin"
 
-VERSION="0.3.2"
+VERSION="0.4.0"
 CONFIG_DIR="${TOUCH_OTP_DIR:-${HOME}/.config/touch-otp}"
 KEY_FILE="${CONFIG_DIR}/se.key"
 VAULT_FILE="${CONFIG_DIR}/vault.json.age"
 INDEX_FILE="${CONFIG_DIR}/index.json"
 POLICY_FILE="${CONFIG_DIR}/policy.json"
+REMOTE_DIR="${TOUCH_OTP_REMOTE_DIR:-${CONFIG_DIR}/remote}"
+REMOTE_VENV_DIR="${CONFIG_DIR}/remote-venv"
 
 TMP_FILES=()
 cleanup() {
@@ -264,6 +266,15 @@ Commands:
       setup-auto-paste           Open macOS Accessibility Settings & reveal TouchOTP.app for auto-paste
       restart                    Restart hotkey LaunchAgent without recompiling (preserves permissions)
       uninstall                  Stop and remove global hotkey LaunchAgent & TouchOTP.app
+  remote [action]                Optional Tailscale HTTPS + Push + Phone Face ID (WebAuthn) remote relay
+      install                    Create isolated Python venv (~/.config/touch-otp/remote-venv) for remote relay
+      setup-notifier             Configure push notifier (dingtalk|ntfy|webhook) in macOS Keychain
+      enroll [--name <device>]   Register phone Face ID / Touch ID Passkey (interactive TTY only)
+      passkeys [list|revoke]     List or revoke registered remote Passkeys
+      request --alias <alias>    Request a 4–8 digit OTP via push + phone Face ID (zero chat leakage)
+      service [install|status|restart|uninstall]
+                                 Manage remote relay LaunchAgent (com.touch-otp.remote)
+      status                     Show remote daemon, Tailscale Serve, Passkeys, and notifier status
   get <alias> [options]          Generate OTP code via Touch ID (outputs only code by default)
       -w, --wait                 Wait for next time window if remaining seconds < threshold
       --min-remaining <sec>      Wait threshold in seconds when --wait is set (default: 5)
@@ -271,6 +282,11 @@ Commands:
       -c, --copy                 Copy generated code to macOS clipboard (pbcopy)
       -q, --quiet                Suppress stdout code output (useful with --copy)
       --agent                    Enforce agent_allowed_tags allowlist (auto-enforced when non-TTY)
+      --remote                   Skip local Touch ID and request 4–8 digit OTP via remote Face ID relay
+      --context <text>           Target URL/service shown on phone confirmation page (remote fallback)
+      --reason <text>            Operation reason shown on phone confirmation page (remote fallback)
+      --digits <4-8>             Expected OTP digit length hint for remote fallback
+      --no-remote-fallback       Disable automatic remote fallback when Mac is locked (-25308)
   meta <alias> [options]         Update alias, note, domains, or tags (triggers Touch ID)
       --rename <new-alias>       Rename entry alias
       --note <text>              Replace entry note
@@ -1602,8 +1618,64 @@ PY
   esac
 }
 
+remote_repo_dir() {
+  local script_real repo_root
+  script_real="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "${BASH_SOURCE[0]}")"
+  repo_root="$(cd "$(dirname "$script_real")/.." && pwd)"
+  printf '%s/remote' "$repo_root"
+}
+
+run_remote_cli() {
+  local remote_pkg py_bin
+  remote_pkg="$(remote_repo_dir)"
+  py_bin="${REMOTE_VENV_DIR}/bin/python"
+  [[ -d "$remote_pkg/touch_otp_remote" ]] || die "remote module not found at $remote_pkg"
+  [[ -x "$py_bin" ]] || die "remote venv not installed; run 'touch-otp remote install' first"
+  TOUCH_OTP_DIR="$CONFIG_DIR" TOUCH_OTP_REMOTE_DIR="$REMOTE_DIR" \
+    PYTHONPATH="${remote_pkg}${PYTHONPATH:+:${PYTHONPATH}}" \
+    "$py_bin" -m touch_otp_remote.cli "$@"
+}
+
+cmd_remote() {
+  local action="${1:-status}"
+  if [[ "$action" == "-h" || "$action" == "--help" ]]; then
+    if [[ -x "${REMOTE_VENV_DIR}/bin/python" ]]; then
+      run_remote_cli --help
+      return $?
+    fi
+    usage
+    return 0
+  fi
+
+  if [[ "$action" == "install" ]]; then
+    shift || true
+    local remote_pkg
+    remote_pkg="$(remote_repo_dir)"
+    [[ -f "${remote_pkg}/pyproject.toml" ]] || die "remote/pyproject.toml not found at ${remote_pkg}"
+    mkdir -p "$CONFIG_DIR"
+    chmod 700 "$CONFIG_DIR"
+    if command -v uv >/dev/null 2>&1; then
+      info "creating isolated remote venv with uv at ${REMOTE_VENV_DIR}..."
+      uv venv --python 3.12 "$REMOTE_VENV_DIR" >/dev/null 2>&1 || uv venv "$REMOTE_VENV_DIR"
+      uv pip install --python "${REMOTE_VENV_DIR}/bin/python" fastapi uvicorn webauthn
+    else
+      require_cmd python3
+      info "creating isolated remote venv with python3 at ${REMOTE_VENV_DIR}..."
+      python3 -m venv "$REMOTE_VENV_DIR"
+      "${REMOTE_VENV_DIR}/bin/pip" install --upgrade pip >/dev/null
+      "${REMOTE_VENV_DIR}/bin/pip" install fastapi uvicorn webauthn
+    fi
+    info "remote relay dependencies installed at ${REMOTE_VENV_DIR}"
+    info "next: touch-otp remote setup-notifier --type dingtalk && touch-otp remote service install && tailscale serve --bg --https=443 http://127.0.0.1:18443"
+    return 0
+  fi
+
+  run_remote_cli "$@"
+}
+
 cmd_get() {
   local alias_name="" wait_next=0 min_remaining=5 as_meta=0 do_copy=0 quiet=0 explicit_agent=""
+  local force_remote=0 no_remote_fallback=0 remote_context="" remote_reason="" remote_digits=""
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -1615,6 +1687,17 @@ cmd_get() {
       -c|--copy) do_copy=1; shift ;;
       -q|--quiet) quiet=1; shift ;;
       --agent) explicit_agent="1"; shift ;;
+      --remote) force_remote=1; shift ;;
+      --no-remote-fallback) no_remote_fallback=1; shift ;;
+      --context)
+        [[ $# -ge 2 ]] || die "--context requires a value"
+        remote_context="$2"; shift 2 ;;
+      --reason)
+        [[ $# -ge 2 ]] || die "--reason requires a value"
+        remote_reason="$2"; shift 2 ;;
+      --digits)
+        [[ $# -ge 2 ]] || die "--digits requires a number (4-8)"
+        remote_digits="$2"; shift 2 ;;
       --human)
         [[ -t 0 || "${TOUCH_OTP_INTERNAL_HUMAN:-0}" == "1" ]] || die "--human requires an interactive terminal"
         explicit_agent="0"; shift ;;
@@ -1630,16 +1713,55 @@ cmd_get() {
     esac
   done
 
-  [[ -n "$alias_name" ]] || die "usage: touch-otp get <alias> [--wait] [--meta] [--copy]"
+  [[ -n "$alias_name" ]] || die "usage: touch-otp get <alias> [--wait] [--meta] [--copy] [--remote]"
   validate_alias "$alias_name"
   [[ "$min_remaining" =~ ^[0-9]+$ ]] || die "--min-remaining must be a non-negative integer"
-
-  require_cmd age oathtool jq
+  if [[ -n "$remote_digits" ]]; then
+    [[ "$remote_digits" =~ ^[4-8]$ ]] || die "--digits must be between 4 and 8"
+  fi
 
   local enforce="0"
   if should_enforce_agent_policy "$explicit_agent"; then
     enforce="1"
   fi
+
+  emit_remote_code() {
+    local remote_args=(request --alias "$alias_name")
+    [[ -n "$remote_context" ]] && remote_args+=(--context "$remote_context")
+    [[ -n "$remote_reason" ]] && remote_args+=(--reason "$remote_reason")
+    [[ -n "$remote_digits" ]] && remote_args+=(--digits "$remote_digits")
+    local r_code="" r_rc=0
+    set +e
+    r_code="$(run_remote_cli "${remote_args[@]}")"
+    r_rc=$?
+    set -e
+    if [[ "$r_rc" -ne 0 ]]; then
+      exit "$r_rc"
+    fi
+    [[ -n "$r_code" ]] || die "remote relay returned empty code"
+    if [[ "$do_copy" -eq 1 ]]; then
+      require_cmd pbcopy
+      printf '%s' "$r_code" | pbcopy
+      info "copied remote code for '$alias_name' to clipboard"
+    fi
+    if [[ "$quiet" -eq 1 ]]; then
+      return 0
+    fi
+    if [[ "$as_meta" -eq 1 ]]; then
+      printf '{"alias":"%s","code":"%s","remaining":0,"period":30,"digits":%d,"source":"remote"}\n' \
+        "$alias_name" "$r_code" "${#r_code}"
+    else
+      printf '%s\n' "$r_code"
+    fi
+    return 0
+  }
+
+  if [[ "$force_remote" -eq 1 ]]; then
+    emit_remote_code
+    return $?
+  fi
+
+  require_cmd age oathtool jq
 
   # Fast check against index.json (also enforces Agent tag allowlist BEFORE Touch ID!).
   if [[ -f "$INDEX_FILE" ]]; then
@@ -1665,8 +1787,33 @@ cmd_get() {
     die "index not found ($INDEX_FILE); refusing agent get without policy-verifiable index (run 'touch-otp reindex')"
   fi
 
-  local vault_json
-  vault_json="$(decrypt_vault)"
+  local vault_json="" decrypt_err_file="" decrypt_rc=0 decrypt_err="" decrypt_err_lc=""
+  decrypt_err_file="$(mktemp "${TMPDIR:-/tmp}/touch-otp-decrypt-err.XXXXXX")"
+  TMP_FILES+=("$decrypt_err_file")
+  set +e
+  vault_json="$(decrypt_vault 2>"$decrypt_err_file")"
+  decrypt_rc=$?
+  set -e
+
+  if [[ "$decrypt_rc" -ne 0 ]]; then
+    decrypt_err="$(cat "$decrypt_err_file" 2>/dev/null || true)"
+    decrypt_err_lc="$(printf '%s' "$decrypt_err" | tr '[:upper:]' '[:lower:]')"
+    # Fail-closed on explicit user cancellation (-128 / user canceled): NEVER fall back to remote!
+    if [[ "$decrypt_err_lc" == *"-128"* || "$decrypt_err_lc" == *"errsecusercanceled"* || "$decrypt_err_lc" == *"user canceled"* || "$decrypt_err_lc" == *"canceled by user"* || "$decrypt_err_lc" == *"laerrorusercancel"* ]]; then
+      [[ -n "$decrypt_err" ]] && printf '%s\n' "$decrypt_err" >&2
+      info "Touch ID cancelled by user; aborting (fail-closed, no remote fallback)"
+      exit 4
+    fi
+    # Automatic remote Face ID fallback ONLY when Mac is locked / non-interactive (-25308)
+    if [[ "$no_remote_fallback" -eq 0 && -x "${REMOTE_VENV_DIR}/bin/python" && -f "${REMOTE_DIR}/credentials.json" ]] \
+      && [[ "$decrypt_err_lc" == *"-25308"* || "$decrypt_err_lc" == *"errsecinteractionnotallowed"* || "$decrypt_err_lc" == *"interaction is not allowed"* ]]; then
+      info "Touch ID unavailable (locked / -25308); switching to remote Face ID relay..."
+      emit_remote_code
+      return $?
+    fi
+    [[ -n "$decrypt_err" ]] && printf '%s\n' "$decrypt_err" >&2
+    exit "$decrypt_rc"
+  fi
 
   # Single jq pass to validate presence, enforce policy (if active), and extract TOTP fields
   local allowed_json="[]" entry_tsv=""
@@ -2409,6 +2556,7 @@ main() {
     pick)     cmd_pick "$@" ;;
     gui-pick) cmd_gui_pick "$@" ;;
     hotkey)   cmd_hotkey "$@" ;;
+    remote)   cmd_remote "$@" ;;
     get)      cmd_get "$@" ;;
     meta)     cmd_meta "$@" ;;
     add)      cmd_add "$@" ;;

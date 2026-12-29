@@ -7,3 +7,7 @@ policy.json
 hotkey.log
 touch-otp-hotkey
 ente-auth-codes-*.txt
+__pycache__/
+*.pyc
+.pytest_cache/
+remote/.venv/

@@ -170,6 +170,7 @@ touch-otp meta github-alice \
 - **硬件绑定防离线爆破**：`se.key` 绑定在本机 Apple Silicon Secure Enclave 芯片中，即便 `vault.json.age` 与 `se.key` 全部被拷贝到其他设备也无法解密。
 - **种子永不落明文、永不进命令行参数**：全程 `umask 077`，配置目录 `0700`、密钥与库文件 `0600`；解密出的种子仅通过 stdin/管道喂给 `oathtool`，`ps` 进程列表中不可见。
 - **非 TTY 自动策略锁定**：凡是 stdin 非交互式终端的调用（AI Agent 工具执行、后台脚本等）或设置 `TOUCH_OTP_AGENT_MODE=1`，均自动强制启用 `policy.json` 白名单，且拒绝 `--human` 绕过参数。
+- **锁屏远程兜底（可选 `touch-otp remote`）**：Mac 物理锁屏导致 Secure Enclave 返回 `OSStatus -25308` 时，可经私有 Tailscale HTTPS + 推送通知（`dingtalk` / `ntfy` / `webhook`）唤起手机 Safari **WebAuthn Face ID（`UV=required`）** 远程提交 4–8 位动态码，零云端 Seed、零聊天留痕；Touch ID 主动取消（`-128`）或手机点拒绝严格 Fail-Closed（退出码 `4`）。
 - **索引与密钥分离**：`index.json` 仅包含 `issuer`、`account`、`domains`、`tags`、`note` 等无敏感信息字段，保证 `list` 和 `suggest` 毫秒级响应且无需触发解密。
 
 ---

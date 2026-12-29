@@ -109,8 +109,9 @@ printf 'Running touch-otp test suite (TOUCH_OTP_DIR=%s)\n' "$TOUCH_OTP_DIR"
 # ---------------------------------------------------------------------------
 section "1. CLI basics, version, help, status & permissions"
 # ---------------------------------------------------------------------------
-assert_eq "version output" "touch-otp 0.3.2" "$("$CLI" --version)"
+assert_eq "version output" "touch-otp 0.4.0" "$("$CLI" --version)"
 assert_contains "help lists hotkey command" "hotkey [action]" "$("$CLI" --help)"
+assert_contains "help lists remote command" "remote [action]" "$("$CLI" --help)"
 assert_fails "unknown command exits non-zero" "$CLI" nonexistent-subcmd
 assert_contains "status reports config dir" "$TOUCH_OTP_DIR" "$("$CLI" status)"
 
@@ -347,7 +348,46 @@ hk_status_out="$(HOME="${TMP_DIR}/fake-home" PATH="${MOCK_BIN}:${PATH}" "$CLI" h
 assert_contains "hotkey status reads key from hotkey.json" "Key combo    : ctrl+opt+k" "$hk_status_out"
 
 # ---------------------------------------------------------------------------
-section "14. Policy reset"
+section "14. Locked-Mac remote fallback & Touch ID cancel fail-closed"
+# ---------------------------------------------------------------------------
+FAKE_AGE_DIR="${TMP_DIR}/fake-age"
+mkdir -p "$FAKE_AGE_DIR" "${TOUCH_OTP_DIR}/remote-venv/bin" "${TOUCH_OTP_DIR}/remote"
+printf '{"version":1,"credentials":[{"credential_id_b64u":"demo"}]}\n' > "${TOUCH_OTP_DIR}/remote/credentials.json"
+cat > "${TOUCH_OTP_DIR}/remote-venv/bin/python" <<'MOCKPY'
+#!/usr/bin/env bash
+printf '4829\n'
+MOCKPY
+chmod 755 "${TOUCH_OTP_DIR}/remote-venv/bin/python"
+
+# Case A: Touch ID cancelled (-128) MUST fail-closed (exit 4) and NEVER invoke remote fallback
+cat > "${FAKE_AGE_DIR}/age" <<'MOCKAGE'
+#!/usr/bin/env bash
+printf 'Error: User canceled (-128)\n' >&2
+exit 1
+MOCKAGE
+chmod 755 "${FAKE_AGE_DIR}/age"
+set +e
+cancel_out="$(PATH="${FAKE_AGE_DIR}:${PATH}" "$CLI" get --agent work-github 2>/dev/null)"
+cancel_rc=$?
+set -e
+assert_eq "Touch ID cancel (-128) exits 4 (fail-closed)" "4" "$cancel_rc"
+assert_eq "Touch ID cancel (-128) never invokes remote fallback" "" "$cancel_out"
+
+# Case B: Mac locked (-25308) automatically falls back to remote relay (supports 4-8 digits)
+cat > "${FAKE_AGE_DIR}/age" <<'MOCKAGE'
+#!/usr/bin/env bash
+printf 'age: error: OSStatus -25308 (errSecInteractionNotAllowed)\n' >&2
+exit 1
+MOCKAGE
+chmod 755 "${FAKE_AGE_DIR}/age"
+locked_out="$(PATH="${FAKE_AGE_DIR}:${PATH}" "$CLI" get --agent work-github --context "https://github.com" 2>/dev/null)"
+assert_eq "Locked Mac (-25308) auto-falls back to remote relay (4-digit OTP)" "4829" "$locked_out"
+
+# Case C: --no-remote-fallback disables automatic fallback on -25308
+assert_fails "--no-remote-fallback refuses fallback on -25308" env PATH="${FAKE_AGE_DIR}:${PATH}" "$CLI" get --agent work-github --no-remote-fallback
+
+# ---------------------------------------------------------------------------
+section "15. Policy reset"
 # ---------------------------------------------------------------------------
 "$CLI" policy clear-agent-tags >/dev/null 2>&1
 assert_eq "clear-agent-tags restores deny-all" "0" "$("$CLI" list --agent --json | jq 'length')"
