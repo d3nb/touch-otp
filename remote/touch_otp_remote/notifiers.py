@@ -52,6 +52,8 @@ class Notifier(Protocol):
 
     def send_test(self, host_url: str) -> None: ...
 
+    def cancel_notification(self, request_id: str) -> None: ...
+
 
 @dataclass
 class DingTalkWebhookNotifier:
@@ -173,6 +175,110 @@ class DingTalkWebhookNotifier:
             }
         )
 
+    def cancel_notification(self, request_id: str) -> None:
+        return
+
+
+@dataclass
+class BarkNotifier:
+    device_url: str
+    timeout_seconds: float = 10.0
+
+    def _endpoint_and_key(self) -> tuple[str, str]:
+        cleaned = self.device_url.strip().rstrip("/")
+        parsed = urllib.parse.urlsplit(cleaned)
+        device_key = parsed.path.strip("/").split("/")[0] if parsed.path.strip("/") else ""
+        if parsed.scheme != "https" or not parsed.netloc or not device_key:
+            raise NotifyError("Invalid Bark device URL (expected https://<host>/<device_key>)")
+        return f"{parsed.scheme}://{parsed.netloc}/push", device_key
+
+    def _post(self, payload: dict) -> dict:
+        endpoint, device_key = self._endpoint_and_key()
+        body = json.dumps({"device_key": device_key, **payload}, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            endpoint,
+            data=body,
+            headers={"Content-Type": "application/json; charset=utf-8"},
+            method="POST",
+        )
+        raw = ""
+        try:
+            # Direct-first avoids stale local HTTP_PROXY/HTTPS_PROXY breaking Bark APNs relay.
+            try:
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with opener.open(req, timeout=self.timeout_seconds) as resp:
+                    raw = resp.read().decode("utf-8", errors="replace")
+            except Exception:
+                with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
+                    raw = resp.read().decode("utf-8", errors="replace")
+        except Exception as exc:
+            raise NotifyError(f"Bark HTTP error: {type(exc).__name__}") from None
+        try:
+            data = json.loads(raw)
+        except Exception:
+            raise NotifyError("Bark returned non-JSON response") from None
+        if int(data.get("code", -1)) != 200:
+            raise NotifyError(f"Bark API error {data.get('code')}: {data.get('message') or 'unknown'}")
+        return data
+
+    def send_otp_request(
+        self,
+        *,
+        request_id: str,
+        approve_url: str,
+        alias: str,
+        issuer: str,
+        account: str,
+        context_url: str,
+        reason: str,
+        sensitive: bool,
+        ttl_seconds: int,
+    ) -> None:
+        # Zero-secret notification: carry only neutral identifier + private Tailscale URL.
+        prefix = "⚠️ " if sensitive else ""
+        label = issuer or alias
+        self._post(
+            {
+                "id": request_id,
+                "title": f"{prefix}TOTP 远程确认 · {alias}",
+                "body": f"{label} · 点击直开 Safari 刷 Face ID（{ttl_seconds}s 有效）",
+                "url": approve_url,
+                "group": "touch-otp",
+                "level": "timeSensitive",
+                "isArchive": "1",
+            }
+        )
+
+    def send_enrollment(self, *, device_name: str, enroll_url: str, ttl_seconds: int) -> None:
+        self._post(
+            {
+                "title": f"touch-otp 绑定 Face ID ({device_name})",
+                "body": f"点击直开 Safari 完成 Passkey 绑定（{ttl_seconds}s 有效）",
+                "url": enroll_url,
+                "group": "touch-otp",
+                "level": "timeSensitive",
+                "isArchive": "1",
+            }
+        )
+
+    def send_test(self, host_url: str) -> None:
+        self._post(
+            {
+                "title": "touch-otp Bark 推送已连通",
+                "body": "后续锁屏 TOTP 请求将直接推送并一键跳转 Safari（零敏感信息）",
+                "url": host_url,
+                "group": "touch-otp",
+                "level": "timeSensitive",
+                "isArchive": "1",
+            }
+        )
+
+    def cancel_notification(self, request_id: str) -> None:
+        try:
+            self._post({"id": request_id, "delete": "1"})
+        except NotifyError:
+            pass
+
 
 @dataclass
 class NtfyNotifier:
@@ -247,6 +353,9 @@ class NtfyNotifier:
             priority="default",
         )
 
+    def cancel_notification(self, request_id: str) -> None:
+        return
+
 
 @dataclass
 class GenericWebhookNotifier:
@@ -308,11 +417,16 @@ class GenericWebhookNotifier:
     def send_test(self, host_url: str) -> None:
         self._post({"event": "test", "host_url": host_url})
 
+    def cancel_notification(self, request_id: str) -> None:
+        return
+
 
 def build_notifier(notifier_type: str, url: str | None, secret: str | None) -> Notifier | None:
     ntype = (notifier_type or "none").strip().lower()
     if ntype == "none" or not url:
         return None
+    if ntype == "bark":
+        return BarkNotifier(device_url=url)
     if ntype == "dingtalk":
         return DingTalkWebhookNotifier(webhook_url=url, signing_secret=secret)
     if ntype == "ntfy":

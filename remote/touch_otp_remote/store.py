@@ -240,6 +240,20 @@ class RequestManager:
         req.event.set()
         return True
 
+    def active_pending_requests(self) -> list[OTPRequest]:
+        self._gc()
+        return [r for r in self._requests.values() if r.status == "PENDING" and not r.is_expired()]
+
+    def cancel_request(self, request_id: str) -> bool:
+        req = self.get_request(request_id)
+        if req is None or req.status != "PENDING":
+            return False
+        req.status = "CANCELED"
+        req._otp_code = None
+        req.challenge = b""
+        req.event.set()
+        return True
+
     def deny_request(self, request_id: str) -> bool:
         req = self.get_request(request_id)
         if req is None or req.status != "PENDING":

@@ -268,10 +268,11 @@ Commands:
       uninstall                  Stop and remove global hotkey LaunchAgent & TouchOTP.app
   remote [action]                Optional Tailscale HTTPS + Push + Phone Face ID (WebAuthn) remote relay
       install                    Create isolated Python venv (~/.config/touch-otp/remote-venv) for remote relay
-      setup-notifier             Configure push notifier (dingtalk|ntfy|webhook) in macOS Keychain
+      setup-notifier             Configure push notifier (bark|dingtalk|ntfy|webhook) in macOS Keychain
       enroll [--name <device>]   Register phone Face ID / Touch ID Passkey (interactive TTY only)
       passkeys [list|revoke]     List or revoke registered remote Passkeys
       request --alias <alias>    Request a 4–8 digit OTP via push + phone Face ID (zero chat leakage)
+      cancel <request_id>        Cancel a pending OTP request and withdraw its push notification
       service [install|status|restart|uninstall]
                                  Manage remote relay LaunchAgent (com.touch-otp.remote)
       status                     Show remote daemon, Tailscale Serve, Passkeys, and notifier status
@@ -1804,12 +1805,30 @@ cmd_get() {
       info "Touch ID cancelled by user; aborting (fail-closed, no remote fallback)"
       exit 4
     fi
-    # Automatic remote Face ID fallback ONLY when Mac is locked / non-interactive (-25308)
+    # Automatic remote Face ID fallback ONLY when Mac is positively verified locked AND -25308 occurred.
+    # Prevents background/non-GUI subshells on an unlocked Mac from spamming phone push notifications.
     if [[ "$no_remote_fallback" -eq 0 && -x "${REMOTE_VENV_DIR}/bin/python" && -f "${REMOTE_DIR}/credentials.json" ]] \
       && [[ "$decrypt_err_lc" == *"-25308"* || "$decrypt_err_lc" == *"errsecinteractionnotallowed"* || "$decrypt_err_lc" == *"interaction is not allowed"* ]]; then
-      info "Touch ID unavailable (locked / -25308); switching to remote Face ID relay..."
-      emit_remote_code
-      return $?
+      if python3 -c '
+import os, plistlib, subprocess, sys
+try:
+    raw = subprocess.check_output(["ioreg", "-n", "Root", "-d1", "-a"], timeout=4, stderr=subprocess.DEVNULL)
+    root = plistlib.loads(raw)
+    if isinstance(root, list):
+        (root,) = root
+    (cur,) = [s for s in root["IOConsoleUsers"] if s.get("kCGSSessionOnConsoleKey") is True]
+    sys.exit(0 if (cur["kCGSSessionUserIDKey"] == os.getuid() and cur.get("CGSSessionScreenIsLocked") is True) else 1)
+except Exception:
+    sys.exit(1)
+'; then
+        info "Touch ID unavailable (confirmed console locked / -25308); switching to remote Face ID relay..."
+        emit_remote_code
+        return $?
+      else
+        [[ -n "$decrypt_err" ]] && printf '%s\n' "$decrypt_err" >&2
+        info "Touch ID returned -25308 but console is NOT confirmed locked; refusing automatic phone push (pass --remote explicitly if intended)."
+        exit "$decrypt_rc"
+      fi
     fi
     [[ -n "$decrypt_err" ]] && printf '%s\n' "$decrypt_err" >&2
     exit "$decrypt_rc"

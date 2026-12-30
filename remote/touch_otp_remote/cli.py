@@ -8,6 +8,7 @@ import json
 import os
 import plistlib
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -103,7 +104,7 @@ def cmd_setup_notifier(args: argparse.Namespace) -> int:
     ntype = args.type.strip().lower()
     url = args.url or getpass.getpass(f"{ntype} Webhook/Topic URL (hidden): ").strip()
     secret = args.secret
-    if not secret and sys.stdin.isatty():
+    if not secret and sys.stdin.isatty() and ntype != "bark":
         prompt = (
             "DingTalk Signing Secret (SEC..., hidden): "
             if ntype == "dingtalk"
@@ -259,25 +260,68 @@ def cmd_request(args: argparse.Namespace) -> int:
             f"Open in phone Safari: {created['approve_url']}"
         )
 
-    deadline = time.monotonic() + args.timeout + 5
-    while time.monotonic() < deadline:
+    def _cancel_active() -> None:
         try:
-            res = _daemon_request(cfg, token, "GET", f"/api/v1/requests/{rid}/wait?timeout=25", timeout=30)
-        except RuntimeError as exc:
-            _eprint(f"ERROR: {exc}")
-            return 2
-        st = res.get("status")
-        if st == "APPROVED" and res.get("otp_code"):
-            print(res["otp_code"], flush=True)
-            return 0
-        if st == "DENIED":
-            _eprint("ERR_USER_DENIED: user explicitly rejected the remote OTP request on phone.")
-            return 4
-        if st in ("EXPIRED", "NOT_FOUND", "CONSUMED"):
-            _eprint(f"ERR_EXPIRED: request ended with status {st}.")
-            return 3
-    _eprint("ERR_EXPIRED: timed out waiting for remote OTP.")
-    return 3
+            _daemon_request(cfg, token, "POST", f"/api/v1/requests/{rid}/cancel", {}, timeout=5.0)
+        except Exception:
+            pass
+
+    interrupted = False
+
+    def _on_signal(_signum: int, _frame: Any) -> None:
+        nonlocal interrupted
+        interrupted = True
+        _cancel_active()
+        raise KeyboardInterrupt
+
+    prev_int = signal.signal(signal.SIGINT, _on_signal)
+    prev_term = signal.signal(signal.SIGTERM, _on_signal)
+    deadline = time.monotonic() + args.timeout + 5
+    try:
+        while time.monotonic() < deadline:
+            try:
+                res = _daemon_request(cfg, token, "GET", f"/api/v1/requests/{rid}/wait?timeout=25", timeout=30)
+            except RuntimeError as exc:
+                _cancel_active()
+                _eprint(f"ERROR: {exc}")
+                return 2
+            st = res.get("status")
+            if st == "APPROVED" and res.get("otp_code"):
+                print(res["otp_code"], flush=True)
+                return 0
+            if st == "DENIED":
+                _eprint("ERR_USER_DENIED: user explicitly rejected the remote OTP request on phone.")
+                return 4
+            if st == "CANCELED":
+                _eprint("ERR_CANCELED: remote OTP request was canceled.")
+                return 4
+            if st in ("EXPIRED", "NOT_FOUND", "CONSUMED"):
+                _eprint(f"ERR_EXPIRED: request ended with status {st}.")
+                return 3
+        _cancel_active()
+        _eprint("ERR_EXPIRED: timed out waiting for remote OTP (notification withdrawn).")
+        return 3
+    except KeyboardInterrupt:
+        if not interrupted:
+            _cancel_active()
+        _eprint("ERR_CANCELED: remote OTP request canceled and withdrawn.")
+        return 130
+    finally:
+        signal.signal(signal.SIGINT, prev_int)
+        signal.signal(signal.SIGTERM, prev_term)
+
+
+def cmd_cancel(args: argparse.Namespace) -> int:
+    cfg_dir = ensure_config_dir(args.config_dir)
+    cfg = load_config(cfg_dir)
+    token = ensure_daemon_token(cfg_dir)
+    try:
+        res = _daemon_request(cfg, token, "POST", f"/api/v1/requests/{args.request_id}/cancel", {}, timeout=10.0)
+    except RuntimeError as exc:
+        _eprint(f"ERROR: {exc}")
+        return 2
+    print(f"cancel request={args.request_id}: {'canceled' if res.get('canceled') else 'not pending'}")
+    return 0
 
 
 def _check_tailscale_serve() -> str:
@@ -408,8 +452,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp_serve.add_argument("--allow-cross-platform", action="store_true")
     sp_serve.set_defaults(func=cmd_serve)
 
-    sp_not = sub.add_parser("setup-notifier", help="Configure push notifier (dingtalk|ntfy|webhook) in macOS Keychain")
-    sp_not.add_argument("--type", choices=["dingtalk", "ntfy", "webhook"], default="dingtalk")
+    sp_not = sub.add_parser("setup-notifier", help="Configure push notifier (bark|dingtalk|ntfy|webhook) in macOS Keychain")
+    sp_not.add_argument("--type", choices=["bark", "dingtalk", "ntfy", "webhook"], default="bark")
     sp_not.add_argument("--url", default="")
     sp_not.add_argument("--secret", default="")
     sp_not.add_argument("--no-test", action="store_true")
@@ -441,6 +485,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp_req.add_argument("--no-push", action="store_true")
     sp_req.set_defaults(func=cmd_request)
 
+    sp_cancel = sub.add_parser("cancel", help="Cancel an active pending OTP request and withdraw its push notification")
+    sp_cancel.add_argument("request_id", help="Pending request UUID to cancel")
+    sp_cancel.set_defaults(func=cmd_cancel)
+
     sp_status = sub.add_parser("status", help="Show daemon, Tailscale Serve, Passkeys, and Notifier status")
     sp_status.set_defaults(func=cmd_status)
 
@@ -452,7 +500,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_cfg.add_argument("--rp-id", default="")
     sp_cfg.add_argument("--rp-origin", default="")
     sp_cfg.add_argument("--port", type=int, default=0)
-    sp_cfg.add_argument("--notifier", choices=["dingtalk", "ntfy", "webhook", "none"], default="")
+    sp_cfg.add_argument("--notifier", choices=["bark", "dingtalk", "ntfy", "webhook", "none"], default="")
     sp_cfg.add_argument("--user", default="")
     sp_cfg.set_defaults(func=cmd_config_set)
 

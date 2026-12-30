@@ -697,6 +697,12 @@ def create_app(
                 status_code=412,
                 detail="ERR_NO_PASSKEY_REGISTERED: run 'touch-otp remote enroll' in a terminal first",
             )
+        pending = manager.active_pending_requests()
+        if pending:
+            raise HTTPException(
+                status_code=409,
+                detail=f"ERR_PENDING_REQUEST_EXISTS: active request {pending[0].request_id} is still pending; cancel or wait for it first",
+            )
         body = await request.json()
         alias = str(body.get("alias") or "").strip()
         if not alias:
@@ -777,7 +783,26 @@ def create_app(
         if status == "APPROVED" and otp_code is not None:
             audit.log("otp_delivered_to_cli", request_id=request_id, alias=req.alias)
             return {"request_id": request_id, "status": "APPROVED", "otp_code": otp_code}
+        if status == "EXPIRED":
+            n = _get_notifier()
+            if n is not None and hasattr(n, "cancel_notification"):
+                await asyncio.to_thread(n.cancel_notification, request_id)
         return {"request_id": request_id, "status": status}
+
+    @app.post("/api/v1/requests/{request_id}/cancel")
+    async def api_cancel_request(
+        request_id: str,
+        request: Request,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _require_local_cli(request, authorization)
+        canceled = manager.cancel_request(request_id)
+        if canceled:
+            audit.log("request_canceled", request_id=request_id)
+            n = _get_notifier()
+            if n is not None and hasattr(n, "cancel_notification"):
+                await asyncio.to_thread(n.cancel_notification, request_id)
+        return {"request_id": request_id, "canceled": canceled}
 
     @app.post("/api/v1/enrollments")
     async def api_create_enrollment(

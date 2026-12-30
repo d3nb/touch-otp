@@ -174,6 +174,15 @@ def _keychain_set(service: str, account: str, secret_value: str) -> None:
         raise RuntimeError(f"Failed to store Keychain item {service}/{account}: {proc.stderr.strip()}")
 
 
+def _keychain_delete(service: str, account: str) -> None:
+    subprocess.run(
+        ["/usr/bin/security", "delete-generic-password", "-s", service, "-a", account],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
 def save_notifier_credentials(
     notifier_type: str,
     url: str,
@@ -181,12 +190,18 @@ def save_notifier_credentials(
     service: str = DEFAULT_KEYCHAIN_SERVICE,
 ) -> None:
     ntype = notifier_type.strip().lower()
-    clean_url = url.strip()
+    clean_url = url.strip().rstrip("/")
     clean_sec = secret.strip()
-    if ntype not in ("dingtalk", "ntfy", "webhook"):
+    if ntype not in ("bark", "dingtalk", "ntfy", "webhook"):
         raise ValueError(f"Unsupported notifier type: {ntype}")
     if not clean_url.startswith("https://"):
         raise ValueError("Notifier URL must use https://")
+    if ntype == "bark":
+        from urllib.parse import urlsplit
+
+        parsed = urlsplit(clean_url)
+        if not parsed.netloc or not parsed.path.strip("/"):
+            raise ValueError("Bark URL must include device key (e.g. https://api.day.app/<device_key>)")
     if ntype == "dingtalk":
         if not clean_url.startswith("https://oapi.dingtalk.com/robot/send"):
             raise ValueError("DingTalk Webhook URL must start with https://oapi.dingtalk.com/robot/send")
@@ -195,6 +210,8 @@ def save_notifier_credentials(
     _keychain_set(service, "notifier_url", clean_url)
     if clean_sec:
         _keychain_set(service, "notifier_secret", clean_sec)
+    else:
+        _keychain_delete(service, "notifier_secret")
 
 
 def load_notifier_credentials(service: str = DEFAULT_KEYCHAIN_SERVICE) -> tuple[str | None, str | None]:

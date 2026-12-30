@@ -20,6 +20,7 @@ from fastapi.testclient import TestClient
 
 from touch_otp_remote.config import RemoteConfig, lookup_touch_otp_metadata
 from touch_otp_remote.notifiers import (
+    BarkNotifier,
     DingTalkWebhookNotifier,
     GenericWebhookNotifier,
     NtfyNotifier,
@@ -243,7 +244,26 @@ def test_deny_fail_closed(env):
     assert client.get(f"/api/v1/requests/{rid}/wait?timeout=1", headers=headers).json()["status"] == "DENIED"
 
 
+def test_single_flight_and_cancel_withdrawal(env):
+    client, _cfg, notifier, auth, headers, _tmp = env
+    _enroll(client, auth, headers)
+    r1 = client.post("/api/v1/requests", json={"alias": "work-demo"}, headers=headers)
+    assert r1.status_code == 200
+    rid = r1.json()["request_id"]
+    # Second concurrent request while first is pending must be rejected (409 single-flight)
+    r2 = client.post("/api/v1/requests", json={"alias": "work-demo"}, headers=headers)
+    assert r2.status_code == 409
+    # Cancel withdraws request cleanly
+    c = client.post(f"/api/v1/requests/{rid}/cancel", json={}, headers=headers)
+    assert c.status_code == 200 and c.json()["canceled"] is True
+    assert client.get(f"/api/v1/requests/{rid}/wait?timeout=1", headers=headers).json()["status"] == "CANCELED"
+    # After cancel, a new request is allowed again
+    r3 = client.post("/api/v1/requests", json={"alias": "work-demo"}, headers=headers)
+    assert r3.status_code == 200
+
+
 def test_notifiers_factory_and_dingtalk_signing():
+    assert isinstance(build_notifier("bark", "https://api.day.app/MOCKKEY123", None), BarkNotifier)
     assert isinstance(build_notifier("dingtalk", "https://oapi.dingtalk.com/robot/send?access_token=x", "SEC1"), DingTalkWebhookNotifier)
     assert isinstance(build_notifier("ntfy", "https://ntfy.sh/demo-topic", None), NtfyNotifier)
     assert isinstance(build_notifier("webhook", "https://example.com/hook", "sec"), GenericWebhookNotifier)

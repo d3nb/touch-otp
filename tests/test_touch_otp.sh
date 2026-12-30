@@ -373,13 +373,28 @@ set -e
 assert_eq "Touch ID cancel (-128) exits 4 (fail-closed)" "4" "$cancel_rc"
 assert_eq "Touch ID cancel (-128) never invokes remote fallback" "" "$cancel_out"
 
-# Case B: Mac locked (-25308) automatically falls back to remote relay (supports 4-8 digits)
+# Case B1: Mac unlocked (-25308 without locked console) MUST refuse automatic phone push
 cat > "${FAKE_AGE_DIR}/age" <<'MOCKAGE'
 #!/usr/bin/env bash
 printf 'age: error: OSStatus -25308 (errSecInteractionNotAllowed)\n' >&2
 exit 1
 MOCKAGE
 chmod 755 "${FAKE_AGE_DIR}/age"
+cat > "${FAKE_AGE_DIR}/ioreg" <<'MOCKIOREG'
+#!/usr/bin/env python3
+import os, plistlib, sys
+sys.stdout.buffer.write(plistlib.dumps({"IOConsoleUsers": [{"kCGSSessionOnConsoleKey": True, "kCGSSessionUserIDKey": os.getuid(), "CGSSessionScreenIsLocked": False}]}))
+MOCKIOREG
+chmod 755 "${FAKE_AGE_DIR}/ioreg"
+assert_fails "Unlocked Mac (-25308) refuses automatic phone push" env PATH="${FAKE_AGE_DIR}:${PATH}" "$CLI" get --agent work-github --context "https://github.com"
+
+# Case B2: Mac confirmed locked (-25308 + CGSSessionScreenIsLocked=True) automatically falls back to remote relay
+cat > "${FAKE_AGE_DIR}/ioreg" <<'MOCKIOREG'
+#!/usr/bin/env python3
+import os, plistlib, sys
+sys.stdout.buffer.write(plistlib.dumps({"IOConsoleUsers": [{"kCGSSessionOnConsoleKey": True, "kCGSSessionUserIDKey": os.getuid(), "CGSSessionScreenIsLocked": True}]}))
+MOCKIOREG
+chmod 755 "${FAKE_AGE_DIR}/ioreg"
 locked_out="$(PATH="${FAKE_AGE_DIR}:${PATH}" "$CLI" get --agent work-github --context "https://github.com" 2>/dev/null)"
 assert_eq "Locked Mac (-25308) auto-falls back to remote relay (4-digit OTP)" "4829" "$locked_out"
 
