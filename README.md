@@ -180,8 +180,8 @@ touch-otp meta github-alice \
 | `touch-otp pick [query]` | Yes | Full vault | Interactive `fzf` picker + Touch ID + clipboard copy |
 | `touch-otp gui-pick` | Yes | Full vault | macOS native dialog picker |
 | `touch-otp hotkey [install\|status\|uninstall]` | No | Local | Manage native macOS global hotkey LaunchAgent (`--key cmd+shift+f12`) |
-| `touch-otp remote [install\|setup-notifier\|enroll\|service\|request\|status]` | Phone Face ID | Optional | Locked-Mac remote OTP relay via Tailscale HTTPS + Push (`dingtalk`/`ntfy`/`webhook`) + Phone Safari WebAuthn (`UV=required`, 4–8 digits, zero cloud seeds) |
-| `touch-otp get <alias> [-w] [-c] [--meta] [--agent] [--remote]` | Yes | Policy-checked | Decrypt via Touch ID (auto-falls back to `remote` on locked Mac `-25308`; fail-closed exit `4` on `-128` cancel) |
+| `touch-otp remote [install\|setup-notifier\|enroll\|service\|request\|cancel\|status]` | Phone Face ID | Optional | Locked-Mac remote OTP relay via Tailscale HTTPS + Push (`bark`/`dingtalk`/`ntfy`/`webhook`, with `delete=1` withdrawal) + Phone Safari WebAuthn (`UV=required`, 4–8 digits, single-flight, zero cloud seeds) |
+| `touch-otp get <alias> [-w] [-c] [--meta] [--agent] [--remote]` | Yes | Policy-checked | Decrypt via Touch ID (auto-falls back to `remote` only when locked `-25308` + `CGSSessionScreenIsLocked=True`; fail-closed exit `4` on `-128` cancel) |
 | `touch-otp meta <alias> [--rename] [--note] [--domains] [--tags]` | Yes | Vault | Edit alias and recommendation metadata |
 | `touch-otp add <alias>` | Yes | Vault | Interactively add/update a Base32 seed or `otpauth://` URI |
 | `touch-otp remove <alias>` | Yes | Vault | Delete an entry |
